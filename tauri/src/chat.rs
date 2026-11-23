@@ -10,6 +10,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha1::{Digest, Sha1};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -393,10 +394,32 @@ async fn video_info(video: &str, creds: &Map<String, Value>) -> Result<Joined, S
 struct Bot {
     run: AtomicU64,
     status: Mutex<Value>,
-    joined: Mutex<Option<(String, String)>>, // (channel, video) of the chat moonlit is in
+    slots: Mutex<Vec<Slot>>, // one per channel or stream moonlit answers in
     creds: Mutex<Map<String, Value>>,
-    last_reply: Mutex<f64>,
-    start_cache: Mutex<(String, f64)>,
+    last_reply: Mutex<HashMap<String, f64>>, // per chat
+    start_cache: Mutex<HashMap<String, f64>>, // video → when it went live
+}
+
+#[derive(Clone)]
+struct Slot {
+    label: String,
+    status: Value,
+    joined: Option<(String, String)>, // (channel, video) of the chat this one is in
+}
+
+pub const MAX_CHATS: usize = 5;
+
+impl Target {
+    // how the status names it when there's more than one
+    fn label(&self) -> String {
+        match self {
+            Target::Channel(p) => {
+                let last = p.rsplit('/').next().unwrap_or(p);
+                if last.starts_with("UC") && last.len() > 12 { format!("{}…", &last[..10]) } else { last.to_string() }
+            }
+            Target::Video(v) => format!("stream {}", v),
+        }
+    }
 }
 
 fn bot() -> Arc<Bot> {
@@ -404,46 +427,93 @@ fn bot() -> Arc<Bot> {
     B.get_or_init(|| Arc::new(Bot {
         run: AtomicU64::new(0),
         status: Mutex::new(json!({ "text": "off", "kind": "off" })),
-        joined: Mutex::new(None),
+        slots: Mutex::new(Vec::new()),
         creds: Mutex::new(Map::new()),
-        last_reply: Mutex::new(0.0),
-        start_cache: Mutex::new((String::new(), 0.0)),
+        last_reply: Mutex::new(HashMap::new()),
+        start_cache: Mutex::new(HashMap::new()),
     })).clone()
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+
 fn set_status(text: &str, kind: &str) {
     let s = json!({ "text": text, "kind": kind });
-    *bot().status.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
+    *lock(&bot().status) = s.clone();
     emit("chat:status", s);
+}
+
+/// one chat's status; the settings show them together ("@main: answering … · @second: waiting …")
+fn slot_status(i: usize, text: &str, kind: &str) {
+    let b = bot();
+    let all = {
+        let mut slots = lock(&b.slots);
+        let Some(slot) = slots.get_mut(i) else { return };
+        slot.status = json!({ "text": text, "kind": kind });
+        slots.clone()
+    };
+    if all.len() == 1 { return set_status(text, kind); }
+    let kinds: Vec<&str> = all.iter().map(|s| s.status["kind"].as_str().unwrap_or("wait")).collect();
+    let kind = if kinds.contains(&"on") { "on" } else if kinds.contains(&"warn") { "warn" } else { "wait" };
+    let text = all.iter().map(|s| format!("{}: {}", s.label, s.status["text"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(" · ");
+    set_status(&text, kind);
+}
+fn set_joined(i: usize, j: Option<(String, String)>) {
+    if let Some(slot) = lock(&bot().slots).get_mut(i) { slot.joined = j; }
+}
+/// the chats moonlit is in right now, in the order you listed them
+fn joined_chats() -> Vec<(String, String)> {
+    lock(&bot().slots).iter().filter_map(|s| s.joined.clone()).collect()
 }
 fn current(me: u64) -> bool {
     bot().run.load(Ordering::SeqCst) == me
 }
 
-fn settings() -> (bool, String, String) {
+// stream: your channel (or a stream); more: other channels or streams to answer in too
+fn settings() -> (bool, String, Vec<String>, String) {
     let c = config::get("chat");
     let enabled = c.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
     let stream = c.get("stream").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let more = c.get("more").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
     let login = secrets::unseal(c.get("login").unwrap_or(&Value::Null));
-    (enabled, stream, login)
+    (enabled, stream, more, login)
 }
 
 pub fn start_saved() {
-    let (enabled, stream, login) = settings();
-    start(enabled, &stream, &login);
+    let (enabled, stream, more, login) = settings();
+    let mut all = vec![stream];
+    all.extend(more);
+    start(enabled, &all, &login);
 }
 
 fn stop() -> u64 {
-    *bot().joined.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    lock(&bot().slots).clear();
     bot().run.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-fn start(enabled: bool, stream: &str, login: &str) {
+/// the channels and streams to answer in: the ones that make sense, each once
+fn targets_in(list: &[String]) -> (Vec<Target>, Vec<String>) {
+    let (mut good, mut bad) = (Vec::new(), Vec::new());
+    for s in list.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        match parse_target(s) {
+            Some(t) if !good.contains(&t) => good.push(t),
+            Some(_) => {}
+            None => bad.push(s.to_string()),
+        }
+    }
+    good.truncate(MAX_CHATS);
+    (good, bad)
+}
+
+fn start(enabled: bool, list: &[String], login: &str) {
     let me = stop();
     if !enabled {
         return set_status("off", "off");
     }
-    let Some(target) = parse_target(stream) else { return set_status("add your channel (like @yourname) or a stream link", "warn") };
+    let (targets, bad) = targets_in(list);
+    if let Some(b) = bad.first() {
+        return set_status(&format!("“{}” isn't a channel (like @name) or a stream link", b.chars().take(60).collect::<String>()), "warn");
+    }
+    if targets.is_empty() { return set_status("add your channel (like @yourname) or a stream link", "warn"); }
     if login.is_empty() {
         return set_status("add the bot login, so the bot can answer in chat", "warn");
     }
@@ -451,15 +521,19 @@ fn start(enabled: bool, stream: &str, login: &str) {
         Ok(c) => *bot().creds.lock().unwrap_or_else(|e| e.into_inner()) = c,
         Err(e) => return set_status(&e, "warn"),
     }
-    tauri::async_runtime::spawn(async move { keep_connected(me, target).await });
+    *lock(&bot().slots) = targets.iter().map(|t| Slot { label: t.label(), status: json!({ "text": "starting…", "kind": "wait" }), joined: None }).collect();
+    slot_status(0, "starting…", "wait");
+    for (i, target) in targets.into_iter().enumerate() {
+        tauri::async_runtime::spawn(async move { keep_connected(me, i, target).await });
+    }
 }
 
-async fn keep_connected(me: u64, target: Target) {
+async fn keep_connected(me: u64, i: usize, target: Target) {
     loop {
         if !current(me) {
             return;
         }
-        let again = connect(me, &target).await;
+        let again = connect(me, i, &target).await;
         if !current(me) || !again {
             return;
         }
@@ -468,31 +542,31 @@ async fn keep_connected(me: u64, target: Target) {
 }
 
 /// Joins the chat and answers until it ends. Returns whether to try again in a minute.
-async fn connect(me: u64, target: &Target) -> bool {
+async fn connect(me: u64, i: usize, target: &Target) -> bool {
     let creds = bot().creds.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let video = match target {
         Target::Video(v) => v.clone(),
         Target::Channel(path) => {
-            set_status("looking for your live stream…", "wait");
+            slot_status(i, if i == 0 { "looking for your live stream…" } else { "looking for their live stream…" }, "wait");
             match youtube_page(&format!("{}{}/live", ORIGIN, path)).await {
-                Ok((404, _)) => { if current(me) { set_status("couldn't join the chat (that channel wasn't found), trying again in a minute", "warn"); } return true; }
+                Ok((404, _)) => { if current(me) { slot_status(i, "couldn't join the chat (that channel wasn't found), trying again in a minute", "warn"); } return true; }
                 Ok((_, html)) => match live_id_from_page(&html) {
                     Some(v) => v,
-                    None => { if current(me) { set_status("waiting for you to go live (checks every minute)", "wait"); } return true; }
+                    None => { if current(me) { slot_status(i, if i == 0 { "waiting for you to go live (checks every minute)" } else { "waiting for them to go live (checks every minute)" }, "wait"); } return true; }
                 },
-                Err(e) => { if current(me) { set_status(&format!("couldn't join the chat ({}), trying again in a minute", e), "warn"); } return true; }
+                Err(e) => { if current(me) { slot_status(i, &format!("couldn't join the chat ({}), trying again in a minute", e), "warn"); } return true; }
             }
         }
     };
     if !current(me) { return false; }
     let joined = match video_info(&video, &creds).await {
         Ok(j) => j,
-        Err(e) => { if current(me) { set_status(&format!("couldn't join the chat ({}), trying again in a minute", e), "warn"); } return true; }
+        Err(e) => { if current(me) { slot_status(i, &format!("couldn't join the chat ({}), trying again in a minute", e), "warn"); } return true; }
     };
     if !current(me) { return false; }
-    *bot().joined.lock().unwrap_or_else(|e| e.into_inner()) = Some((joined.channel.clone(), joined.video.clone()));
+    set_joined(i, Some((joined.channel.clone(), joined.video.clone())));
     let title = if joined.title.is_empty() { "your stream".to_string() } else { joined.title.clone() };
-    set_status(&format!("answering !nowplaying in “{}”", title), "on");
+    slot_status(i, &format!("answering !nowplaying in “{}”", title), "on");
 
     let mut token = live_reload_continuation(&joined.channel, &joined.video);
     let mut first = true;
@@ -507,40 +581,40 @@ async fn connect(me: u64, target: &Target) -> bool {
             Err(e) => {
                 failures += 1;
                 if failures <= 3 { tokio::time::sleep(Duration::from_secs(1)).await; continue; }
-                *bot().joined.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                set_status(&format!("lost the chat ({}), trying again in a minute", e), "warn");
+                set_joined(i, None);
+                slot_status(i, &format!("lost the chat ({}), trying again in a minute", e), "warn");
                 return true;
             }
         };
         let Some(cc) = payload.pointer("/continuationContents/liveChatContinuation") else {
             // the stream ended (or the chat was turned off)
-            *bot().joined.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            set_joined(i, None);
             if let Some(reason) = payload.pointer("/contents/messageRenderer/text") {
                 let r = runs_text(reason);
                 if !r.is_empty() && !matches!(target, Target::Channel(_)) {
-                    set_status(&format!("couldn't join the chat ({}), trying again in a minute", r), "warn");
+                    slot_status(i, &format!("couldn't join the chat ({}), trying again in a minute", r), "warn");
                     return true;
                 }
             }
             match target {
-                Target::Channel(_) => { set_status("your stream ended, waiting for the next one", "wait"); return true; }
-                Target::Video(_) => { set_status("that stream has ended. use your channel instead, so moonlit finds the next one", "warn"); return false; }
+                Target::Channel(_) => { slot_status(i, if i == 0 { "your stream ended, waiting for the next one" } else { "their stream ended, waiting for the next one" }, "wait"); return true; }
+                Target::Video(_) => { slot_status(i, "that stream has ended. use your channel instead, so moonlit finds the next one", "warn"); return false; }
             }
         };
         if !first {
             for a in cc.get("actions").and_then(|a| a.as_array()).cloned().unwrap_or_default() {
                 if let Some(item) = a.pointer("/addChatItemAction/item/liveChatTextMessageRenderer") {
-                    answer(item).await;
+                    answer(item, &joined.channel, &joined.video).await;
                 }
             }
         }
         first = false;
         let next = cc.get("continuations").and_then(|c| c.as_array()).and_then(|a| a.first()).and_then(|c| c.as_object()).and_then(|o| o.values().next()).cloned();
         let Some(next) = next.filter(|n| n.get("continuation").is_some()) else {
-            *bot().joined.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            set_joined(i, None);
             match target {
-                Target::Channel(_) => { set_status("your stream ended, waiting for the next one", "wait"); return true; }
-                Target::Video(_) => { set_status("that stream has ended. use your channel instead, so moonlit finds the next one", "warn"); return false; }
+                Target::Channel(_) => { slot_status(i, if i == 0 { "your stream ended, waiting for the next one" } else { "their stream ended, waiting for the next one" }, "wait"); return true; }
+                Target::Video(_) => { slot_status(i, "that stream has ended. use your channel instead, so moonlit finds the next one", "warn"); return false; }
             }
         };
         token = next.get("continuation").and_then(|c| c.as_str()).unwrap_or("").to_string();
@@ -575,7 +649,7 @@ pub fn command(text: &str) -> Option<(String, String)> {
     Some(("nowplaying".into(), String::new()))
 }
 
-async fn answer(item: &Value) {
+async fn answer(item: &Value, channel: &str, video: &str) {
     let text = runs_text(item.get("message").unwrap_or(&Value::Null));
     let badges: Vec<String> = item.get("authorBadges").and_then(|b| b.as_array()).cloned().unwrap_or_default().iter()
         .filter_map(|b| b.pointer("/liveChatAuthorBadgeRenderer/icon/iconType").and_then(|t| t.as_str()).map(String::from)).collect();
@@ -589,24 +663,28 @@ async fn answer(item: &Value) {
                 "name": item.get("authorName").map(runs_text).filter(|s| !s.is_empty()).unwrap_or_else(|| "someone".into()),
                 "mod": badges.iter().any(|b| b == "MODERATOR"),
                 "owner": badges.iter().any(|b| b == "OWNER"),
-            }
+            },
+            // the answer goes back to this chat
+            "to": { "youtube": { "channel": channel, "video": video } },
         }));
         return;
     }
     let now = crate::config::now_ms();
     {
         let b = bot();
-        let mut last = b.last_reply.lock().unwrap_or_else(|e| e.into_inner());
-        if now - *last < REPLY_GAP_MS { return; }
-        *last = now;
+        let mut last = lock(&b.last_reply);
+        let at = last.entry(video.to_string()).or_insert(0.0);
+        if now - *at < REPLY_GAP_MS { return; }
+        *at = now;
     }
-    send(reply_for(&overlay::get().now())).await;
+    send(reply_for(&overlay::get().now()), channel, video).await;
 }
 
-async fn send(text: String) {
-    let Some((channel, video)) = bot().joined.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+async fn send(text: String, channel: &str, video: &str) {
+    // only to chats moonlit is in
+    if !joined_chats().iter().any(|(c, v)| c == channel && v == video) { return; }
     let creds = bot().creds.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let body = json!({ "richMessage": { "textSegments": [{ "text": text }] }, "params": send_message_params(&channel, &video) });
+    let body = json!({ "richMessage": { "textSegments": [{ "text": text }] }, "params": send_message_params(channel, video) });
     let res = post("/youtubei/v1/live_chat/send_message", body, &creds).await;
     let err = match res {
         Ok(v) if v.get("timeoutDurationUsec").is_some() => Some("the bot is in a timeout".to_string()),
@@ -622,8 +700,8 @@ async fn send(text: String) {
 /* ───────────── what the page asks ───────────── */
 #[tauri::command]
 pub fn chat_get() -> Value {
-    let (enabled, stream, login) = settings();
-    json!({ "enabled": enabled, "stream": stream, "hasLogin": !login.is_empty(), "status": bot().status.lock().unwrap_or_else(|e| e.into_inner()).clone() })
+    let (enabled, stream, more, login) = settings();
+    json!({ "enabled": enabled, "stream": stream, "more": more, "max": MAX_CHATS, "hasLogin": !login.is_empty(), "status": lock(&bot().status).clone() })
 }
 
 // login: a new value to save, '' to forget it, or left out to keep the saved one
@@ -636,6 +714,11 @@ pub fn chat_set(next: Value) -> Value {
     if !c.is_object() { c = json!({}); }
     if let Some(b) = next.get("enabled").and_then(|v| v.as_bool()) { c["enabled"] = json!(b); }
     if let Some(s) = next.get("stream").and_then(|v| v.as_str()) { c["stream"] = json!(s.trim().chars().take(300).collect::<String>()); }
+    if let Some(list) = next.get("more").and_then(|v| v.as_array()) {
+        let more: Vec<String> = list.iter().filter_map(|v| v.as_str()).map(|s| s.trim().chars().take(300).collect::<String>())
+            .filter(|s| !s.is_empty()).take(MAX_CHATS - 1).collect();
+        c["more"] = json!(more);
+    }
     if let Some(s) = next.get("login").and_then(|v| v.as_str()) { c["login"] = secrets::seal(s.trim()); }
     config::set("chat", c);
     start_saved();
@@ -647,33 +730,36 @@ pub fn chat_preview() -> String {
     reply_for(&overlay::get().now())
 }
 
-// an answer from the player (song requests), split into 200-character messages; `to` is where
-// the command came from when that wasn't YouTube (a Discord message)
+// an answer from the player (song requests), back where the command came from: a YouTube chat
+// (split into 200-character messages) or a Discord command
 #[tauri::command]
 pub async fn chat_say(text: String, to: Option<Value>) {
     if let Some(d) = to.as_ref().and_then(|t| t.get("discord")) {
         return crate::discord::say(d, &text).await;
     }
+    let chat = to.as_ref().and_then(|t| t.get("youtube"))
+        .and_then(|y| Some((y["channel"].as_str()?.to_string(), y["video"].as_str()?.to_string())))
+        .or_else(|| joined_chats().into_iter().next());
+    let Some((channel, video)) = chat else { return };
     let text: String = text.chars().take(1000).collect();
     for part in split_message(&text, 200) {
-        send(part).await;
+        send(part, &channel, &video).await;
     }
 }
 
 // when the stream moonlit's chat is in went live (ms), or 0 when that isn't known
 #[tauri::command]
+// (with more than one chat: the first one in your list that's live, your own channel first)
 pub async fn chat_live_start() -> f64 {
-    let Some((_, video)) = bot().joined.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return 0.0 };
-    {
-        let b = bot();
-        let c = b.start_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if c.0 == video && c.1 > 0.0 { return c.1; }
+    for (_, video) in joined_chats() {
+        if let Some(at) = lock(&bot().start_cache).get(&video).copied().filter(|a| *a > 0.0) { return at; }
+        let at = youtube_page(&format!("{}/watch?v={}", ORIGIN, video)).await.map(|(_, h)| live_start_from_page(&h)).unwrap_or(0.0);
+        if at > 0.0 {
+            lock(&bot().start_cache).insert(video, at);
+            return at;
+        }
     }
-    let at = youtube_page(&format!("{}/watch?v={}", ORIGIN, video)).await.map(|(_, h)| live_start_from_page(&h)).unwrap_or(0.0);
-    if at > 0.0 {
-        *bot().start_cache.lock().unwrap_or_else(|e| e.into_inner()) = (video, at);
-    }
-    at
+    0.0
 }
 
 #[cfg(test)]
@@ -687,6 +773,15 @@ mod tests {
         assert_eq!(parse_target("https://studio.youtube.com/video/dQw4w9WgXcQ/livestreaming"), Some(Target::Video("dQw4w9WgXcQ".into())));
         assert_eq!(parse_target("https://www.youtube.com/channel/UC_aEa8K-EOJ3D6gOs7HcyNg"), Some(Target::Channel("/channel/UC_aEa8K-EOJ3D6gOs7HcyNg".into())));
         assert_eq!(parse_target("https://example.com/x"), None);
+    }
+    #[test]
+    fn several_targets() {
+        let list: Vec<String> = ["@main", " ", "https://youtu.be/dQw4w9WgXcQ", "@main", "not a channel"].iter().map(|s| s.to_string()).collect();
+        let (good, bad) = targets_in(&list);
+        assert_eq!(good, vec![Target::Channel("/@main".into()), Target::Video("dQw4w9WgXcQ".into())]);
+        assert_eq!(bad, vec!["not a channel".to_string()]);
+        assert_eq!(good[0].label(), "@main");
+        assert_eq!(Target::Channel("/channel/UC_aEa8K-EOJ3D6gOs7HcyNg".into()).label(), "UC_aEa8K-E…");
     }
     #[test]
     fn iso() {

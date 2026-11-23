@@ -881,3 +881,5 @@ body.asleep *, body.asleep *::before, body.asleep *::after { animation-play-stat
 body:not(.is-desktop) .desktop-only { display: none !important; }
 /* phones can't pick a whole folder from the browser */
 @media (pointer: coarse) { #addFolderBtn { display: none; } }
+#chatMore { display: grid; gap: 6px; margin: 6px 0; }
+#chatMore:empty { display: none; }

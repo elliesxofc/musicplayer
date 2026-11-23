@@ -107,8 +107,25 @@
   const C = D.chat;
   const on = $('#chatOn'), stream = $('#chatStream'), login = $('#chatLogin');
 
+  // more channels or streams the bot answers in too (a second channel, a collab, …)
+  let maxChats = 5;
+  const moreBox = $('#chatMore');
+  const moreValues = () => [...moreBox.querySelectorAll('input')].map(i => i.value.trim()).filter(Boolean);
+  function addMoreRow(value = '') {
+    const row = document.createElement('span');
+    row.className = 'sr-add-row';
+    row.innerHTML = '<input type="text" spellcheck="false" autocomplete="off" placeholder="@anotherchannel or a stream link"><button class="pill" type="button">remove</button>';
+    row.querySelector('input').value = value;
+    row.querySelector('button').onclick = () => { row.remove(); showAddMore(); save(); };
+    moreBox.append(row);
+    showAddMore();
+    return row.querySelector('input');
+  }
+  function showAddMore() { $('#chatAddMore').hidden = moreBox.children.length >= maxChats - 1; }
+  $('#chatAddMore').onclick = () => addMoreRow().focus();
+
   async function save(extra = {}) {
-    const next = { enabled: on.checked, stream: stream.value, ...extra };
+    const next = { enabled: on.checked, stream: stream.value, more: moreValues(), ...extra };
     if (login.value.trim()) next.login = login.value;
     const s = await C.set(next);
     if (next.login) { login.value = ''; login.placeholder = 'saved ✓ (paste a new one to replace it)'; }
@@ -212,11 +229,13 @@
   C.onCommand(async ({ cmd, to }) => {
     if (cmd !== 'uptime' && cmd !== 'aboutme') return;
     // Discord commands always get an answer (they show "thinking…" until they do)
-    if (!prefs.get(cmd === 'uptime' ? 'cmdUptime' : 'cmdAbout', true)) { if (to) C.say('that command is off right now.', to); return; }
-    // YouTube chat: one answer every 10 seconds per command, however many people ask
-    if (!to) {
-      if (Date.now() - (lastInfo[cmd] || 0) < 10_000) return;
-      lastInfo[cmd] = Date.now();
+    const discord = !!(to && to.discord);
+    if (!prefs.get(cmd === 'uptime' ? 'cmdUptime' : 'cmdAbout', true)) { if (discord) C.say('that command is off right now.', to); return; }
+    // YouTube chat: one answer every 10 seconds per command and chat, however many people ask
+    if (!discord) {
+      const key = `${cmd}:${(to && to.youtube && to.youtube.video) || ''}`;
+      if (Date.now() - (lastInfo[key] || 0) < 10_000) return;
+      lastInfo[key] = Date.now();
     }
     C.say(cmd === 'uptime' ? await uptimeAnswer() : aboutAnswer(), to);
   });
@@ -268,6 +287,10 @@
     const c = await C.get();
     on.checked = c.enabled;
     stream.value = c.stream;
+    maxChats = c.max || 5;
+    moreBox.replaceChildren();
+    (c.more || []).forEach(v => addMoreRow(v));
+    showAddMore();
     if (c.hasLogin) login.placeholder = 'saved ✓ (paste a new one to replace it)';
     setStatus($('#chatStatus'), c.status);
   })();

@@ -493,6 +493,11 @@
       <label class="field"><span>your channel, like <b>@yourname</b> (finds each live stream by itself), or one stream's link</span>
         <input type="text" id="chatStream" spellcheck="false" autocomplete="off" placeholder="@yourname">
       </label>
+      <div class="field">
+        <span>more channels or streams to answer in too (optional: your second channel, a collab, …). the bot answers each chat in that chat</span>
+        <div id="chatMore"></div>
+        <button class="link-btn" id="chatAddMore" type="button">+ add another channel or stream</button>
+      </div>
       <label class="field"><span id="chatLoginLabel">bot login</span>
         <input type="password" id="chatLogin" spellcheck="false" autocomplete="off" placeholder="paste the line PowerShell printed">
       </label>

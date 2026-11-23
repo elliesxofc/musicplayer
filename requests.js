@@ -208,7 +208,7 @@
     // answers go back where the command came from: YouTube chat, or the Discord command
     const say = text => C.say(text, to);
     // a Discord command always gets an answer (it shows "thinking…" until it does)
-    say.always = !!to;
+    say.always = !!(to && to.discord);
     if (!on()) { if (say.always) say('song requests are off right now.'); return; }
     if (cmd === 'sr') request(user, args, say);
     else if (cmd === 'queue') queue(say);

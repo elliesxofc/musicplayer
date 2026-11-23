@@ -43,6 +43,10 @@ mod urls {
 // not asked for, the normal song wins
 pub const VERSION_WORDS: &str = "instrumental|karaoke|acapella|a cappella|acoustic|remix|live|cover|slowed|reverb|sped up|speed up|nightcore|8d|extended|piano|orchestral|lofi|lo-fi|bass boosted|radio edit|cut|demo";
 
+// videos about a song rather than the song: a reaction, a review, a lesson, a 10-hour loop…
+// Only picked when they're asked for ("!sr congratulations reaction").
+pub const NOT_SONG_WORDS: &str = "reaction|reactions|reacts|reacting|react|review|reviews|reviewing|tutorial|lesson|how to play|how to sing|explained|breakdown|analysis|interview|behind the scenes|podcast|vlog|tier list|first time hearing|first listen|commentary|parody|meme|compilation|hour|hours|loop";
+
 // Bits that copyright-free channels add to video titles (the same patterns tidy songs already
 // in the library, see app.js).
 const TITLE_EXTRAS: [&str; 3] = [
@@ -67,6 +71,9 @@ pub fn request_score(e: &Value, query: &str) -> i64 {
     let (asked, got) = (versions_in(query), versions_in(&sv(e, "title")));
     for v in &asked { score += if got.contains(v) { 8 } else { -8 }; }
     for v in &got { if !asked.contains(v) { score -= 5; } }
+    let not_song = Regex::new(&format!(r"\b({})\b", NOT_SONG_WORDS)).unwrap();
+    let asked_words: HashSet<String> = not_song.find_iter(&plain(query)).map(|m| m.as_str().to_string()).collect();
+    if not_song.find_iter(&plain(&sv(e, "title"))).any(|m| !asked_words.contains(m.as_str())) { score -= 12; }
     score
 }
 
@@ -877,5 +884,12 @@ mod tests {
     fn score() {
         let e = json!({ "title": "Song (Instrumental)", "channel": "X" });
         assert!(request_score(&e, "song instrumental") > request_score(&json!({ "title": "Song", "channel": "X" }), "song instrumental"));
+        // the song, not a video about it (unless that's what was asked for)
+        let reaction = json!({ "title": "TSeries BEEF! Pewdiepie (Congratulations) [REACTION!!]", "channel": "LayedBakDFR" });
+        let song = json!({ "title": "Congratulations", "channel": "PewDiePie" });
+        assert!(request_score(&song, "pewdiepie congratulations") > request_score(&reaction, "pewdiepie congratulations"));
+        assert!(request_score(&reaction, "pewdiepie congratulations reaction") > request_score(&song, "pewdiepie congratulations reaction"));
+        let loop10 = json!({ "title": "Faded 10 Hours", "channel": "Alan Walker" });
+        assert!(request_score(&json!({ "title": "Faded", "channel": "Alan Walker" }), "alan walker faded") > request_score(&loop10, "alan walker faded"));
     }
 }

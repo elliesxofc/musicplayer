@@ -627,7 +627,7 @@ async fn connect(me: u64, i: usize, target: &Target) -> bool {
 
 fn request_command() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?is)^!(sr|songrequest|queue|q|skip|wrongsong|uptime|aboutme)(?:\s+(.*))?$").unwrap())
+    R.get_or_init(|| Regex::new(r"(?is)^!(sr|songrequest|queue|q|skip|wrongsong|uptime|aboutme|playlists|playlist|pl)(?:\s+(.*))?$").unwrap())
 }
 
 /// A chat command moonlit answers, as (command, what came after it): "nowplaying", or one the
@@ -636,7 +636,7 @@ pub fn command(text: &str) -> Option<(String, String)> {
     let text = text.trim();
     if let Some(c) = request_command().captures(text) {
         let cmd = c[1].to_lowercase();
-        let cmd = match cmd.as_str() { "songrequest" => "sr".to_string(), "q" => "queue".to_string(), _ => cmd };
+        let cmd = match cmd.as_str() { "songrequest" => "sr".to_string(), "q" => "queue".to_string(), "pl" => "playlist".to_string(), _ => cmd };
         let args: String = c.get(2).map(|m| m.as_str().trim()).unwrap_or("").chars().take(300).collect();
         return Some((cmd, args));
     }
@@ -802,6 +802,8 @@ mod tests {
         assert_eq!(c("!nowplayingx"), None);
         assert_eq!(c("!SongRequest  Faded  ").as_deref(), Some("sr|Faded"));
         assert_eq!(c("!q").as_deref(), Some("queue|"));
+        assert_eq!(c("!pl Chill Vibes").as_deref(), Some("playlist|Chill Vibes"));
+        assert_eq!(c("!playlists").as_deref(), Some("playlists|"));
         assert_eq!(c("!skipped"), None);
         assert_eq!(c("hello !sr x"), None);
     }

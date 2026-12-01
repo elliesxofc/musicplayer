@@ -91,14 +91,18 @@
     return found.sort((a, b) => a.score - b.score).slice(0, n).map(x => x.t);
   }
   if (D.discord && D.discord.onSuggest) {
-    D.discord.onSuggest(({ req, query, user }) => {
+    D.discord.onSuggest(({ req, query, user, kind }) => {
       if (!on()) return D.discord.suggestions(req, { on: false });
+      const lists = playlistsOn() && mayRequestPlaylists(user);
+      if (kind === 'playlist') return D.discord.suggestions(req, { on: true, library: lists ? playlistMatches(query || '', 25) : [] });
       // the value shows in Discord ("used /sr song: …"): the song's name when that finds this exact song
       const library = libraryMatches(query || '', 10).map(t => {
         const name = songName(t);
         return { name, value: name.length <= 100 && findInLibrary(name) === t ? name : `library:${t.id}` };
       });
-      D.discord.suggestions(req, { on: true, library, rules: rulesFor(user) });
+      // playlists whose name matches what's typed come first
+      const pls = lists && (query || '').trim().length >= 2 ? playlistMatches(query, 3) : [];
+      D.discord.suggestions(req, { on: true, library: [...pls, ...library].slice(0, 10), rules: rulesFor(user) });
     });
   }
 
@@ -115,6 +119,12 @@
     if (!mod && waiting >= PER_VIEWER) return say(`${user.name}, you already have ${PER_VIEWER} songs waiting. Wait for one to play first.`);
     if (!mod) cooldowns.set(user.id, Date.now() + COOLDOWN);
 
+    // a whole playlist: a YouTube playlist link, one of moonlit's playlists by its exact name,
+    // or one picked from Discord's suggestions
+    if (isPlaylistLink(query) || /^playlist:/.test(query) || (exactPlaylist(query) && !exactSong(query))) {
+      if (!mod) cooldowns.delete(user.id);
+      return requestPlaylist(user, query, say);
+    }
     const link = /https?:\/\/|(^|\s)(www\.)?(youtube\.com|youtu\.be)\//i.test(query);
     // a library song picked from Discord's suggestions
     const picked = /^library:(.+)$/.exec(query);
@@ -126,22 +136,14 @@
       const job = { by: user.name, userId: user.id, query, cancelled: false, at: Date.now() };
       pending.push(job);
       render();
-      const result = await D.download.request(query, rulesFor(user)).catch(err => ({ ok: false, reason: 'error', error: err.message }));
+      const got = await fromYouTube(query, rulesFor(user), job);
       pending.splice(pending.indexOf(job), 1);
       render();
-      if (!result.ok) {
+      if (got.error) {
         cooldowns.delete(user.id); // a request that didn't work doesn't count
-        return say(`${user.name}, ${why(result)}`);
+        return say(`${user.name}, ${got.error}`);
       }
-      const had = new Set(state.tracks.map(t => t.id));
-      await openExternalFiles([result.file], { play: false, quiet: true });
-      // found by its file: other imports can run at the same time (e.g. a big playlist downloading)
-      const fileName = result.file.split(/[\\/]/).pop();
-      const matches = state.tracks.filter(t => t.file && t.file.name === fileName);
-      track = matches.find(t => !had.has(t.id)) || matches[matches.length - 1];
-      if (!track) return say(`${user.name}, something went wrong adding that song.`);
-      // downloaded just for this request: deleted again once it has played (your own songs never are)
-      if (!had.has(track.id) && cleanupOn()) markTemporary(track.id, result.file);
+      track = got.track;
       if (job.cancelled) { // taken back (!wrongsong) while it downloaded
         dropIfTemporary(track.id);
         if (say.always) say(`${user.name}, that request was taken back.`);
@@ -156,6 +158,22 @@
     say(`${user.name}, ${songName(track)} has been added to the queue (#${songRequests.length}).`);
   }
 
+  // downloads a song for a request and adds it to the library: { track } or { error }
+  async function fromYouTube(query, rules) {
+    const result = await D.download.request(query, rules).catch(err => ({ ok: false, reason: 'error', error: err.message }));
+    if (!result.ok) return { error: why(result) };
+    const had = new Set(state.tracks.map(t => t.id));
+    await openExternalFiles([result.file], { play: false, quiet: true });
+    // found by its file: other imports can run at the same time (e.g. a big playlist downloading)
+    const fileName = result.file.split(/[\\/]/).pop();
+    const matches = state.tracks.filter(t => t.file && t.file.name === fileName);
+    const track = matches.find(t => !had.has(t.id)) || matches[matches.length - 1];
+    if (!track) return { error: 'something went wrong adding that song.' };
+    // downloaded just for this request: deleted again once it has played (your own songs never are)
+    if (!had.has(track.id) && cleanupOn()) markTemporary(track.id, result.file);
+    return { track };
+  }
+
   function why(r) {
     const max = maxMinutes();
     switch (r.reason) {
@@ -167,6 +185,100 @@
       case 'not-found': case 'empty': return "I couldn't find that song.";
       default: return "I couldn't get that song right now. Try another one.";
     }
+  }
+
+  /* ───────────── playlists: moonlit's own, and YouTube playlist links ─────────────
+     A playlist request queues its songs in the playlist's order (songs already playing or
+     waiting are skipped, blocked words still count). By default only mods and you can request
+     a whole playlist. !wrongsong takes back the whole playlist. */
+  const playlistsOn = () => prefs.get('srPlaylists', true);
+  const viewersPlaylists = () => prefs.get('srPlaylistsAll', false);
+  const playlistMax = () => Math.max(1, Math.min(50, Number(prefs.get('srPlMax', 20)) || 20));
+  const isPlaylistLink = q => /^(https?:\/\/)?(www\.|m\.|music\.)?youtube\.com\/(playlist|watch)\?/i.test(q.trim()) && /[?&]list=[\w-]{10,}/.test(q) && !/[?&]v=/.test(q);
+  // playlists with songs in the library, and the songs in them that can be requested
+  const playable = pl => pl.ids.map(byId).filter(t => t && !blockedIn(`${t.title} ${t.artist} ${t.album}`));
+  const requestable = () => (typeof playlists !== 'undefined' ? playlists : []).filter(pl => playable(pl).length);
+  const exactPlaylist = q => requestable().find(pl => norm(pl.name) === norm(q)) || null;
+  const exactSong = q => state.tracks.some(t => norm(t.title) === norm(q) || norm(`${t.artist} ${t.title}`) === norm(q));
+  function findPlaylist(q) {
+    const id = /^playlist:(.+)$/.exec(q);
+    if (id) return requestable().find(pl => pl.id === id[1]) || null;
+    const exact = exactPlaylist(q);
+    if (exact) return exact;
+    const words = norm(q).split(' ').filter(Boolean);
+    return requestable().filter(pl => words.length && words.every(w => norm(pl.name).includes(w)))
+      .sort((a, b) => a.name.length - b.name.length)[0] || null;
+  }
+  const mayRequestPlaylists = user => isMod(user) || viewersPlaylists();
+
+  let batches = 0;
+  async function requestPlaylist(user, query, say) {
+    if (!playlistsOn()) return say(`${user.name}, playlist requests are off right now.`);
+    if (!query) return say(`${user.name}, type !playlist and a playlist's name (!playlists lists them) or a YouTube playlist link.`);
+    if (!mayRequestPlaylists(user)) return say(`${user.name}, only mods can request whole playlists. Request one song with !sr.`);
+    const batch = ++batches, max = playlistMax();
+    const queued = id => id === state.currentId || songRequests.some(r => r.id === id);
+    const add = t => { songRequests.push({ id: t.id, by: user.name, userId: user.id, at: Date.now(), batch }); };
+
+    if (!isPlaylistLink(query)) {
+      const pl = findPlaylist(query);
+      if (!pl) return say(`${user.name}, there's no playlist called "${query}". !playlists lists them.`);
+      const from = songRequests.length + 1;
+      const songs = playable(pl).filter(t => !queued(t.id)).slice(0, max);
+      if (!songs.length) return say(`${user.name}, every song from ${pl.name} is already playing or in the queue.`);
+      songs.forEach(add);
+      requestsChanged();
+      return say(`${user.name}, ${songs.length} song${songs.length === 1 ? '' : 's'} from ${pl.name} ${songs.length === 1 ? 'has' : 'have'} been added to the queue (#${from}${songs.length > 1 ? `–${songRequests.length}` : ''}).`);
+    }
+
+    // a YouTube playlist: each song is downloaded and checked like an !sr link, one at a time
+    const rules = rulesFor(user);
+    const job = { by: user.name, userId: user.id, query: 'a YouTube playlist', cancelled: false, at: Date.now(), batch };
+    pending.push(job);
+    render();
+    const list = await D.download.playlist(query, rules, max).catch(err => ({ ok: false, reason: 'error', error: err.message }));
+    if (!list.ok || !list.songs.length) {
+      pending.splice(pending.indexOf(job), 1);
+      render();
+      if (!list.ok) return say(`${user.name}, ${list.reason === 'link' ? "that isn't a YouTube playlist link." : "I couldn't read that playlist right now."}`);
+      return say(`${user.name}, none of the songs in that playlist can be requested${list.total ? '' : ' (it looks empty or private)'}.`);
+    }
+    const title = list.title || 'that playlist';
+    say(`${user.name}, getting ${list.songs.length} song${list.songs.length === 1 ? '' : 's'} from ${title} ready…`);
+    let added = 0;
+    for (const [i, s] of list.songs.entries()) {
+      if (job.cancelled) break;
+      job.query = `${title} (${i + 1}/${list.songs.length})`;
+      render();
+      const got = await fromYouTube(`https://www.youtube.com/watch?v=${s.id}`, rules);
+      if (got.error) continue;
+      if (job.cancelled) { dropIfTemporary(got.track.id); break; }
+      if (queued(got.track.id)) continue;
+      add(got.track);
+      added++;
+      requestsChanged();
+    }
+    pending.splice(pending.indexOf(job), 1);
+    render();
+    if (job.cancelled) return;
+    say(added ? `${user.name}, ${added} song${added === 1 ? '' : 's'} from ${title} ${added === 1 ? 'has' : 'have'} been added to the queue.` : `${user.name}, I couldn't get any songs from ${title}.`);
+  }
+
+  function listPlaylists(say) {
+    if (!playlistsOn()) return say('playlist requests are off right now.');
+    const list = requestable();
+    if (!list.length) return say('There are no playlists to request yet.');
+    const names = list.map(pl => `${pl.name} (${playable(pl).length})`).join(', ');
+    say(`Playlists: ${names}. Request one with !playlist and its name.`);
+  }
+
+  // the playlists Discord suggests while someone types /playlist (or /sr)
+  function playlistMatches(query, n) {
+    const words = norm(query).split(' ').filter(Boolean);
+    return requestable().filter(pl => words.every(w => norm(pl.name).includes(w))).slice(0, n).map(pl => {
+      const unique = requestable().filter(x => norm(x.name) === norm(pl.name)).length === 1;
+      return { name: `${pl.name} (${playable(pl).length} songs)`, value: unique && pl.name.length <= 100 ? pl.name : `playlist:${pl.id}`, playlist: true };
+    });
   }
 
   function queue(say) {
@@ -190,11 +302,22 @@
     const q = [...songRequests].reverse().find(r => r.userId === user.id);
     if (p && (!q || p.at > q.at)) {
       p.cancelled = true;
+      if (p.batch) { // a YouTube playlist still downloading: the songs already queued go too
+        songRequests.filter(r => r.batch === p.batch).forEach(r => { songRequests.splice(songRequests.indexOf(r), 1); dropIfTemporary(r.id); });
+        requestsChanged();
+      }
       render();
       cooldowns.delete(user.id);
       return say(`${user.name}, your request for "${p.query}" was removed.`);
     }
     if (!q) return say(`${user.name}, you don't have a song in the queue.`);
+    if (q.batch) { // a whole playlist goes back
+      const gone = songRequests.filter(r => r.batch === q.batch);
+      gone.forEach(r => { songRequests.splice(songRequests.indexOf(r), 1); dropIfTemporary(r.id); });
+      pending.filter(p => p.batch === q.batch).forEach(p => { p.cancelled = true; });
+      requestsChanged();
+      return say(`${user.name}, the ${gone.length} songs from your playlist request were removed from the queue.`);
+    }
     const name = songName(byId(q.id) || { title: 'your song' });
     songRequests.splice(songRequests.indexOf(q), 1);
     dropIfTemporary(q.id);
@@ -204,13 +327,17 @@
   }
 
   C.onCommand(({ cmd, args, user, to }) => {
-    if (!['sr', 'queue', 'skip', 'wrongsong'].includes(cmd)) return;
+    if (!['sr', 'playlist', 'playlists', 'queue', 'skip', 'wrongsong'].includes(cmd)) return;
     // answers go back where the command came from: YouTube chat, or the Discord command
-    const say = text => C.say(text, to);
-    // a Discord command always gets an answer (it shows "thinking…" until it does)
-    say.always = !!(to && to.discord);
+    // a Discord command always gets an answer (it shows "thinking…" until it does), and there
+    // the commands are slash commands: "type !sr …" reads "type /sr …"
+    const discord = !!(to && to.discord);
+    const say = text => C.say(discord ? text.replace(/(^|[\s(])!(sr|playlists|playlist|queue|skip|wrongsong)\b/g, '$1/$2') : text, to);
+    say.always = discord;
     if (!on()) { if (say.always) say('song requests are off right now.'); return; }
     if (cmd === 'sr') request(user, args, say);
+    else if (cmd === 'playlist') requestPlaylist(user, args, say);
+    else if (cmd === 'playlists') listPlaylists(say);
     else if (cmd === 'queue') queue(say);
     else if (cmd === 'skip') skip(user, say);
     else if (cmd === 'wrongsong') wrongSong(user, say);
@@ -427,6 +554,15 @@
   addBox.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); addChannel(); } };
   savedNote(srChannels, $('#srChannelsSaved'), 'channel');
   savedNote(srBlocked, $('#srBlockedSaved'), 'word');
+  // playlist requests
+  const srPl = $('#srPlaylists'), srPlAll = $('#srPlaylistsAll'), srPlMax = $('#srPlMax');
+  srPl.checked = playlistsOn();
+  srPlAll.checked = viewersPlaylists();
+  srPlMax.value = playlistMax();
+  $('#srPlField').hidden = !srPl.checked;
+  srPl.onchange = () => { prefs.set('srPlaylists', srPl.checked); $('#srPlField').hidden = !srPl.checked; };
+  srPlAll.onchange = () => prefs.set('srPlaylistsAll', srPlAll.checked);
+  srPlMax.onchange = () => { prefs.set('srPlMax', Math.max(1, Math.min(50, Math.round(Number(srPlMax.value) || 20)))); srPlMax.value = playlistMax(); };
   srMax.oninput = () => { const n = Math.round(Number(srMax.value)); if (n >= 1 && n <= 60) prefs.set('srMax', n); };
   srMax.onchange = () => { prefs.set('srMax', Math.max(1, Math.min(60, Math.round(Number(srMax.value) || 10)))); srMax.value = maxMinutes(); };
 })();

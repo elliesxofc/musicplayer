@@ -513,7 +513,7 @@
       <p class="hint small chat-preview" id="chatPreview"></p>
       <div class="sr-box" id="discordBox" hidden>
         <p class="eyebrow">discord</p>
-        <p class="hint small">the same commands in your Discord server, as slash commands: <b>/nowplaying</b>, <b>/sr</b>, <b>/queue</b>, <b>/skip</b>, <b>/wrongsong</b>, <b>/uptime</b> and <b>/aboutme</b> (type <b>/</b> in Discord and they show up). they work in your server, in DMs with the bot, and, once you add moonlit to your Discord account, in any server or DM. while someone types a song in <b>/sr</b>, Discord lists matching songs from your library and from YouTube to pick from (only ones that person is allowed to request). your own bot answers them. the server's owner and people whose roles can manage messages count as mods. the settings above and below (song requests, limits, blocked words) count for Discord too.</p>
+        <p class="hint small">the same commands in your Discord server, as slash commands: <b>/nowplaying</b>, <b>/sr</b>, <b>/playlist</b>, <b>/playlists</b>, <b>/queue</b>, <b>/skip</b>, <b>/wrongsong</b>, <b>/uptime</b> and <b>/aboutme</b> (type <b>/</b> in Discord and they show up). they work in your server, in DMs with the bot, and, once you add moonlit to your Discord account, in any server or DM. while someone types a song in <b>/sr</b>, Discord lists matching songs from your library and from YouTube to pick from (only ones that person is allowed to request). your own bot answers them. the server's owner and people whose roles can manage messages count as mods. the settings above and below (song requests, limits, blocked words) count for Discord too.</p>
         <label class="check"><input type="checkbox" id="dcOn"> answer / commands in my Discord server</label>
         <details class="sp-web" id="dcSetup">
           <summary>make your bot (once, about 2 minutes)</summary>
@@ -552,7 +552,7 @@
       </div>
       <div class="sr-box" id="srBox" hidden>
         <p class="eyebrow">song requests</p>
-        <label class="check"><input type="checkbox" id="srOn"> <span>take song requests: <b>!sr</b>, <b>!queue</b>, <b>!skip</b> (mods), <b>!wrongsong</b></span></label>
+        <label class="check"><input type="checkbox" id="srOn"> <span>take song requests: <b>!sr</b>, <b>!playlist</b>, <b>!queue</b>, <b>!skip</b> (mods), <b>!wrongsong</b></span></label>
         <p class="hint small"><b>!sr</b> looks in your library first. if the song isn't there (or it's a YouTube link), moonlit downloads it, adds it to your library and plays it next. 10 seconds between requests and up to 3 waiting per viewer; mods and you skip those limits. any song in your library can be requested, so keep songs you wouldn't play on stream out of it.</p>
         <label class="check"><input type="checkbox" id="srAny"> <span>allow <b>any</b> YouTube song (copyrighted music can get your stream muted)</span></label>
         <label class="check"><input type="checkbox" id="srModsAny"> <span>mods and you can request any song (off: everyone follows the channel list)</span></label>
@@ -578,6 +578,12 @@
         </label>
         <div class="sr-save-row"><button class="pill" id="srBlockedSave" type="button">save list</button><span class="sr-saved" id="srBlockedSaved"></span></div>
         <label class="field sr-max"><span>longest song (minutes)</span><input type="number" id="srMax" min="1" max="60" step="1"></label>
+        <label class="check"><input type="checkbox" id="srPlaylists"> <span>take playlist requests: <b>!playlist</b> and a playlist's name (one of your moonlit playlists) or a YouTube playlist link, <b>!playlists</b> lists yours. <b>!sr</b> with a playlist's exact name or a playlist link works too. its songs are queued in order; <b>!wrongsong</b> takes the whole playlist back</span></label>
+        <div id="srPlField">
+          <label class="check"><input type="checkbox" id="srPlaylistsAll"> <span>viewers can request whole playlists too (off: only mods and you)</span></label>
+          <label class="field sr-max"><span>most songs from one playlist request</span><input type="number" id="srPlMax" min="1" max="50" step="1"></label>
+          <p class="hint small">YouTube playlists follow the same rules as <b>!sr</b> (channels, longest song, blocked words): songs that don't pass are skipped, and each is downloaded in turn.</p>
+        </div>
         <label class="check"><input type="checkbox" id="srCleanup"> <span>delete downloaded requests after they play (they're kept apart in the <b>requests</b> folder inside your download folder; songs that were already in your library stay)</span></label>
         <button class="link-btn danger" id="srOldBtn" type="button" hidden></button>
       </div>

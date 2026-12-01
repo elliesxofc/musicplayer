@@ -101,6 +101,9 @@ fn commands(everywhere: bool) -> Value {
         plain("nowplaying", "the song that's playing right now"),
         { "name": "sr", "type": 1, "description": "request a song: from the library, or YouTube",
           "options": [{ "type": 3, "name": "song", "description": "a song name or a YouTube link (pick one from the list, or type your own)", "required": true, "max_length": 300, "autocomplete": true }] },
+        { "name": "playlist", "type": 1, "description": "request a whole playlist: one of moonlit's playlists, or a YouTube playlist link",
+          "options": [{ "type": 3, "name": "playlist", "description": "a playlist's name (pick one from the list) or a YouTube playlist link", "required": true, "max_length": 300, "autocomplete": true }] },
+        plain("playlists", "the playlists you can request"),
         plain("queue", "the next requested songs"),
         plain("skip", "skip the song that's playing (mods)"),
         plain("wrongsong", "take back your last request"),
@@ -346,21 +349,23 @@ async fn on_typing(d: &Value) {
     let (_, _, only) = settings();
     let here = only.is_empty() || my_server(d).is_none() || d["channel_id"].as_str() == Some(only.as_str());
     let mut choices: Vec<Value> = Vec::new();
-    if here && d["data"]["name"] == "sr" {
+    let kind = d["data"]["name"].as_str().unwrap_or("");
+    if here && (kind == "sr" || kind == "playlist") {
         let (tx, rx) = tokio::sync::oneshot::channel();
         lock(&bot().asking).insert(id.clone(), tx);
-        emit("discord:suggest", json!({ "req": id, "query": query, "user": user_of(d) }));
+        emit("discord:suggest", json!({ "req": id, "query": query, "user": user_of(d), "kind": kind }));
         let page = tokio::time::timeout(Duration::from_millis(1200), rx).await.ok().and_then(|r| r.ok()).unwrap_or(Value::Null);
         lock(&bot().asking).remove(&id);
         if page["on"].as_bool() == Some(true) {
             for l in page["library"].as_array().into_iter().flatten().take(10) {
                 let (Some(name), Some(value)) = (l["name"].as_str(), l["value"].as_str()) else { continue };
                 if value.is_empty() || value.chars().count() > 100 { continue; }
-                choices.push(json!({ "name": cut(&format!("📁 {}", name), 100), "value": value }));
+                let icon = if l["playlist"].as_bool() == Some(true) || kind == "playlist" { "🎶" } else { "📁" };
+                choices.push(json!({ "name": cut(&format!("{} {}", icon, name), 100), "value": value }));
             }
             let r = &page["rules"];
             let looks_like_link = query.contains("://") || query.contains("youtu");
-            if query.chars().count() >= 2 && !looks_like_link && r.is_object() {
+            if kind == "sr" && query.chars().count() >= 2 && !looks_like_link && r.is_object() {
                 let list = |k: &str| r[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>();
                 let found = tokio::time::timeout(Duration::from_millis(1500), crate::downloader::suggest(
                     &query, &list("channels"), r["anyChannel"].as_bool().unwrap_or(false), r["maxSeconds"].as_f64().unwrap_or(600.0), &list("blocked"),
@@ -395,7 +400,7 @@ async fn on_command(d: &Value) {
     }
     let cmd = d["data"]["name"].as_str().unwrap_or("").to_string();
     let args: String = d["data"]["options"].as_array().into_iter().flatten()
-        .find(|o| o["name"] == "song").and_then(|o| o["value"].as_str()).unwrap_or("").trim().chars().take(300).collect();
+        .find(|o| o["name"] == "song" || o["name"] == "playlist").and_then(|o| o["value"].as_str()).unwrap_or("").trim().chars().take(300).collect();
     // "thinking…" first: Discord wants an answer within 3 seconds, downloads take longer
     let deferred = http().post(format!("{}/interactions/{}/{}/callback", api(), id, token)).json(&json!({ "type": 5 })).send().await;
     if !deferred.map(|r| r.status().is_success()).unwrap_or(false) { return; }
@@ -410,7 +415,7 @@ async fn on_command(d: &Value) {
     if cmd == "nowplaying" {
         return say(&to, &chat::reply_for(&overlay::get().now())).await;
     }
-    if !["sr", "queue", "skip", "wrongsong", "uptime", "aboutme"].contains(&cmd.as_str()) {
+    if !["sr", "playlist", "playlists", "queue", "skip", "wrongsong", "uptime", "aboutme"].contains(&cmd.as_str()) {
         return say(&to, "moonlit doesn't know that command.").await;
     }
     // the player answers these (it knows the library, the queue and OBS), back to this command
@@ -534,7 +539,7 @@ mod tests {
     fn command_list() {
         let c = commands(true);
         let names: Vec<&str> = c.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["nowplaying", "sr", "queue", "skip", "wrongsong", "uptime", "aboutme"]);
+        assert_eq!(names, ["nowplaying", "sr", "playlist", "playlists", "queue", "skip", "wrongsong", "uptime", "aboutme"]);
         for x in c.as_array().unwrap() { assert!(x["description"].as_str().unwrap().len() <= 100); assert_eq!(x["contexts"], json!([0, 1, 2])); }
         assert_eq!(commands(false)[0]["integration_types"], json!([0]));
     }

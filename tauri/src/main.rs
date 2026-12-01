@@ -285,7 +285,7 @@ fn main() {
             spotify::spotify_local, spotify::spotify_open,
             downloader::dl_add, downloader::dl_add_list, downloader::dl_list, downloader::dl_cancel, downloader::dl_retry,
             downloader::dl_cancel_all, downloader::dl_clear, downloader::dl_folder, downloader::dl_choose_folder,
-            downloader::dl_open_folder, downloader::dl_request, downloader::dl_forget_request, downloader::dl_request_files,
+            downloader::dl_open_folder, downloader::dl_request, downloader::dl_playlist, downloader::dl_forget_request, downloader::dl_request_files,
             moving::move_status, moving::move_run, moving::move_take, moving::move_blob, moving::move_done,
         ])
         .setup(|app| {

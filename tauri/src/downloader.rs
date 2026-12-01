@@ -817,6 +817,53 @@ pub async fn dl_request(query: String, rules: Value) -> Value {
     let max = rules.get("maxSeconds").and_then(|v| v.as_f64()).filter(|v| *v > 0.0).unwrap_or(600.0).clamp(60.0, 3600.0);
     request(query, list("channels", 200), rules.get("anyChannel").and_then(|v| v.as_bool()).unwrap_or(false), max, list("blocked", 500)).await
 }
+/// A YouTube playlist link from chat: its songs that pass the request rules (allowed channel,
+/// not too long, no blocked words, not private or deleted), in the playlist's order, at most
+/// `max`. Each is then requested on its own, like `!sr <link>`.
+#[tauri::command]
+pub async fn dl_playlist(url: String, rules: Value, max: usize) -> Value {
+    let list = |k: &str, n: usize| rules.get(k).and_then(|v| v.as_array()).map(|a| a.iter().take(n).map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<String>>()).unwrap_or_default();
+    let max_seconds = rules.get("maxSeconds").and_then(|v| v.as_f64()).filter(|v| *v > 0.0).unwrap_or(600.0).clamp(60.0, 3600.0);
+    let any_channel = rules.get("anyChannel").and_then(|v| v.as_bool()).unwrap_or(false);
+    let Some(list_id) = playlist_id(&url) else { return json!({ "ok": false, "reason": "link" }) };
+    let r: Result<Value, String> = async {
+        ensure_ready().await?;
+        let found = run_json(&["--flat-playlist".into(), "-J".into(), format!("https://www.youtube.com/playlist?list={}", list_id)]).await?;
+        let entries: Vec<Value> = found.get("entries").and_then(|e| e.as_array()).cloned().unwrap_or_default();
+        let (picked, total) = pick_playlist(&entries, &list("channels", 200), any_channel, max_seconds, &list("blocked", 500), max.clamp(1, 50));
+        Ok(json!({ "ok": true, "title": sv(&found, "title"), "total": total, "songs": picked }))
+    }.await;
+    r.unwrap_or_else(|e| json!({ "ok": false, "reason": "error", "error": e }))
+}
+
+/// the list= of a YouTube playlist link (a link to one video in a playlist is that video)
+pub fn playlist_id(url: &str) -> Option<String> {
+    let with_scheme = if url.to_lowercase().starts_with("http") { url.to_string() } else { format!("https://{}", url) };
+    let u = url::Url::parse(with_scheme.trim()).ok()?;
+    let host = u.host_str()?.to_lowercase();
+    if !Regex::new(r"(^|\.)(youtube\.com|youtu\.be)$").unwrap().is_match(&host) { return None; }
+    let q: HashMap<String, String> = u.query_pairs().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    if q.contains_key("v") || host.ends_with("youtu.be") { return None; }
+    q.get("list").filter(|l| Regex::new(r"^[\w-]{10,64}$").unwrap().is_match(l)).cloned()
+}
+
+fn pick_playlist(entries: &[Value], channels_list: &[String], any_channel: bool, max_seconds: f64, blocked: &[String], max: usize) -> (Vec<Value>, usize) {
+    let keys: Vec<String> = channels_list.iter().map(|l| channels::channel_key(l)).filter(|k| !k.is_empty()).collect();
+    let picked = entries.iter()
+        .filter(|e| !sv(e, "id").is_empty() && !matches!(sv(e, "title").as_str(), "[Private video]" | "[Deleted video]"))
+        .filter(|e| sv(e, "live_status") != "is_live" && sv(e, "live_status") != "is_upcoming")
+        .filter(|e| e["duration"].as_f64().map(|d| d <= max_seconds).unwrap_or(false))
+        .filter(|e| !blocked_by(&format!("{} {} {}", sv(e, "title"), sv(e, "channel"), sv(e, "uploader")), blocked))
+        .filter(|e| any_channel || allowed_channel(e, &keys))
+        .take(max)
+        .map(|e| {
+            let channel = [sv(e, "channel"), sv(e, "uploader")].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
+            json!({ "id": sv(e, "id"), "title": sv(e, "title"), "channel": channel })
+        })
+        .collect();
+    (picked, entries.len())
+}
+
 // a request's download that has played: delete the file (only files moonlit downloaded for requests)
 #[tauri::command]
 pub fn dl_forget_request(file: String) -> bool {
@@ -884,6 +931,19 @@ mod tests {
     fn score() {
         let e = json!({ "title": "Song (Instrumental)", "channel": "X" });
         assert!(request_score(&e, "song instrumental") > request_score(&json!({ "title": "Song", "channel": "X" }), "song instrumental"));
+        assert_eq!(playlist_id("https://www.youtube.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG").as_deref(), Some("PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"));
+        assert_eq!(playlist_id("youtube.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG&si=x").as_deref(), Some("PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"));
+        assert_eq!(playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"), None);
+        assert_eq!(playlist_id("https://example.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"), None);
+        let e = |id: &str, title: &str, ch: &str, d: f64| json!({ "id": id, "title": title, "channel": ch, "channel_id": "", "duration": d });
+        let entries = vec![e("a", "Song A", "NoCopyrightSounds", 200.0), e("b", "[Private video]", "", 0.0), e("c", "Too Long", "NoCopyrightSounds", 4000.0),
+            e("d", "Other channel", "Somebody", 200.0), e("f", "Song F", "NoCopyrightSounds", 180.0), e("g", "Song G", "NoCopyrightSounds", 180.0)];
+        let ncs = vec!["NoCopyrightSounds".to_string()];
+        let (p, total) = pick_playlist(&entries, &ncs, false, 600.0, &[], 2);
+        assert_eq!(total, 6);
+        assert_eq!(p.iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "f"]);
+        let (p, _) = pick_playlist(&entries, &ncs, true, 600.0, &["song f".to_string()], 10);
+        assert_eq!(p.iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "d", "g"]);
         // the song, not a video about it (unless that's what was asked for)
         let reaction = json!({ "title": "TSeries BEEF! Pewdiepie (Congratulations) [REACTION!!]", "channel": "LayedBakDFR" });
         let song = json!({ "title": "Congratulations", "channel": "PewDiePie" });

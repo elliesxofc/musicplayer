@@ -105,6 +105,8 @@
       chooseFolder: () => call('dl_choose_folder'),
       openFolder: () => call('dl_open_folder'),
       request: (query, rules) => call('dl_request', { query: String(query), rules: rules || {} }),
+      // a YouTube playlist link from chat: its songs that pass the rules (at most max)
+      playlist: (url, rules, max) => call('dl_playlist', { url: String(url), rules: rules || {}, max: Number(max) || 20 }),
       forgetRequest: file => call('dl_forget_request', { file: String(file) }),
       requestFiles: () => call('dl_request_files'),
       onUpdate: cb => on('dl:update', job => cb(job)),

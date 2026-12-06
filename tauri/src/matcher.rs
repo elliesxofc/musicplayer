@@ -104,8 +104,12 @@ mod tests {
         assert_eq!(pick(&e, &song, &none).map(|v| v["id"].clone()), Some(json!("c")));
         assert_eq!(pick(&e[..2], &song, &none).map(|v| v["id"].clone()), Some(json!("a")));
         assert!(pick(&e[3..], &song, &none).is_none());
-        assert_eq!(crate::downloader::request_score(&json!({"title":"Song (Instrumental)","channel":"X"}), "song instrumental"), 12);
-        assert_eq!(crate::downloader::request_score(&json!({"title":"Song Live at Wembley","channel":"Café"}), "song"), -3);
+        assert_eq!(crate::downloader::request_score(&json!({"title":"Song (Instrumental)","channel":"X"}), "song instrumental"), 16); // 2 words + all found (4) + the asked version (8)
+        assert_eq!(crate::downloader::request_score(&json!({"title":"Song Live at Wembley","channel":"Café"}), "song"), 1); // 1 word + all found (4) - a version not asked for (5)
+        // the named artist's song beats another artist's song with the same name
+        assert!(crate::downloader::request_score(&json!({"title":"Jim Yosef - Eclipse [NCS Release]","channel":"NoCopyrightSounds"}), "eclipse by jim yosef") > crate::downloader::request_score(&json!({"title":"Elektronomia - Eclipse","channel":"NoCopyrightSounds"}), "eclipse by jim yosef"));
+        // "on" isn't found inside "money"
+        assert_eq!(crate::downloader::request_score(&json!({"title":"Money","channel":"X"}), "on"), 0);
         assert_eq!(crate::downloader::tidy_artist("A ; B//C / D"), "A, B//C, D");
     }
 }

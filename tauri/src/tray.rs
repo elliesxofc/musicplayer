@@ -123,6 +123,7 @@ fn menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         &MenuItem::with_id(app, "prev", "previous song", true, None::<&str>)?,
         &PredefinedMenuItem::separator(app)?,
         &MenuItem::with_id(app, "open", "open moonlit", true, None::<&str>)?,
+        &MenuItem::with_id(app, "player2", "open player 2", true, None::<&str>)?,
         &MenuItem::with_id(app, "quit", "quit moonlit", true, None::<&str>)?,
     ])
 }
@@ -154,6 +155,7 @@ pub fn apply() {
             .on_menu_event(|app, e| match e.id().as_ref() {
                 "toggle" | "next" | "prev" => emit("tray:command", json!(e.id().as_ref())),
                 "open" => show(),
+                "player2" => { let _ = crate::open_deck2(app); }
                 "quit" => {
                     set_quitting(true);
                     crate::quit(app);

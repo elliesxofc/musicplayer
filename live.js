@@ -151,7 +151,7 @@
   /* ───────────── Discord: the same commands, with your own bot ───────────── */
   const DC = D.discord;
   if (DC) {
-    const dOn = $('#dcOn'), dToken = $('#dcToken'), dChannel = $('#dcChannel');
+    const dOn = $('#dcOn'), dToken = $('#dcToken'), dChannel = $('#dcChannel'), dBridge = $('#dcBridge');
     const showDiscord = info => {
       if (!info) return;
       setStatus($('#dcStatus'), info.status);
@@ -166,6 +166,7 @@
     };
     async function saveDiscord() {
       const next = { enabled: dOn.checked, channel: dChannel.value };
+      if (dBridge) next.bridge = dBridge.checked;
       if (dToken.value.trim()) next.token = dToken.value;
       const info = await DC.set(next);
       if (next.token) dToken.value = '';
@@ -173,12 +174,14 @@
       showDiscord(info);
     }
     dOn.onchange = () => saveDiscord();
+    if (dBridge) dBridge.onchange = () => saveDiscord();
     $('#dcSave').onclick = () => saveDiscord().then(() => toast('saved'));
     DC.onStatus(async s => { setStatus($('#dcStatus'), s); showDiscord(await DC.get()); });
     $('#discordBox').hidden = false;
     DC.get().then(info => {
       if (!info) return;
       dOn.checked = info.enabled;
+      if (dBridge) dBridge.checked = !!info.bridge;
       dChannel.value = info.channel;
       $('#dcSetup').open = !info.hasToken;
       showDiscord(info);

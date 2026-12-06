@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "what moonlit's own window may use",
-  "windows": ["main"],
+  "windows": ["main", "deck2"],
   "permissions": ["core:default"]
 }

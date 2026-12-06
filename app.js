@@ -8,6 +8,13 @@ const $ = (s, r = document) => r.querySelector(s);
 // set when running as the desktop app (Electron); see desktop/preload.js
 const desktop = window.moonlitDesktop || null;
 document.body.classList.toggle('is-desktop', !!desktop);
+// which player this window is: 1 (the main one) or 2 (player 2, a separate player with its own
+// library, playlists, queue and settings: its own storage, so songs never mix between the two)
+const DECK = (desktop && Number(desktop.deck)) || 1;
+const STORE = DECK === 1 ? 'moonlit' : 'moonlit' + DECK;
+const APP_NAME = DECK === 1 ? 'moonlit' : 'moonlit · player ' + DECK;
+document.body.classList.toggle('is-player2', DECK !== 1);
+if (DECK !== 1) document.title = APP_NAME;
 
 const THEMES = [
   { id: 'midnight-rose', name: 'midnight rose', swatch: 'linear-gradient(135deg,#2a0f22 30%,#ff7eb6)', color: '#170a14' },
@@ -23,16 +30,34 @@ let overlayPalette = null; // the current theme's colours for the OBS overlay (w
 
 /* ───────────── tiny storage helpers ───────────── */
 const prefs = {
-  get(k, d) { try { const v = localStorage.getItem('moonlit:' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem('moonlit:' + k, JSON.stringify(v)); } catch { /* private mode */ } },
+  get(k, d) { try { const v = localStorage.getItem(STORE + ':' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(STORE + ':' + k, JSON.stringify(v)); } catch { /* private mode */ } },
 };
+
+// Player 2 starts with the main player's saved settings (theme, effects, overlay look, notifications...).
+// Its own: the library, playlists, queue, volume and sound output, and the main-player-only features
+// (song requests, OBS connection, downloads). Copied once on its first start; "copy settings from the
+// main player" in its settings copies them again.
+const DECK_OWN = /^(autoResume|playlists|order|last|libHidden|volume|sinkId|sinkLabel|shuffle|repeat|sr[A-Z].*|srOn|oc[A-Z].*|dl[A-Z].*|cmd[A-Z].*|obsStream.*|aboutMe|watermark)$/;
+function copyMainSettings() {
+  let n = 0;
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (!k || !k.startsWith('moonlit:')) continue;
+    const name = k.slice('moonlit:'.length);
+    if (DECK_OWN.test(name)) continue;
+    try { localStorage.setItem(STORE + ':' + name, localStorage.getItem(k)); n++; } catch { /* full */ }
+  }
+  return n;
+}
+if (DECK !== 1 && !prefs.get('seededFromMain', false)) { copyMainSettings(); prefs.set('seededFromMain', true); }
 
 const DB = (() => {
   let dbp = null;
   function open() {
     if (!dbp) {
       dbp = new Promise((resolve, reject) => {
-        const req = indexedDB.open('moonlit', 2);
+        const req = indexedDB.open(DECK === 1 ? 'moonlit' : 'moonlit-' + DECK, 2);
         req.onupgradeneeded = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains('tracks')) db.createObjectStore('tracks', { keyPath: 'id' });
@@ -1271,7 +1296,7 @@ async function loadTrack(id, startAt = 0) {
   queueObsWrite();
   overlayTrack();
   el.artist.textContent = [t.artist, t.album].filter(Boolean).join(' — ') || 'unknown artist';
-  document.title = `${t.title} · moonlit`;
+  document.title = `${t.title} · ${APP_NAME}`;
   const url = coverUrl(t);
   el.cover.hidden = !url; el.labelIcon.hidden = !!url;
   if (url) el.cover.src = url;
@@ -1946,6 +1971,17 @@ async function setupDesktop() {
     toast(login.checked ? 'moonlit will open when your PC starts' : "moonlit won't open by itself any more");
   };
   resume.onchange = () => prefs.set('autoResume', resume.checked);
+  if (DECK !== 1) {
+    // player 2: only its own settings (starting with the PC, the tray and closing belong to the app, on the main player)
+    for (const id of ['openAtLogin', 'askClose', 'trayOn', 'notifyOn', 'notifyAlways']) $('#' + id).closest('label').hidden = true;
+    for (const p of $('#desktopSection').querySelectorAll('.hint.small')) p.hidden = true;
+    $('#player2Hint').hidden = false;
+    $('#player2Copy').hidden = false;
+    $('#player2Copy').onclick = () => { const n = copyMainSettings(); toast(`copied ${n} settings from the main player`); setTimeout(() => location.reload(), 900); };
+  } else if (desktop.player2) {
+    $('#player2Row').hidden = false;
+    $('#player2Btn').onclick = () => desktop.player2.open().catch(() => toast("player 2 couldn't open"));
+  }
   if (desktop.tray) setupTray();
   if (desktop.onCloseRequest) setupCloseAsk();
   // minimised or hidden in the tray: pause the animations and the ring (the music, the OBS
@@ -2528,7 +2564,7 @@ async function moveIn() {
   if (desktop) {
     obsSection.querySelector('.hint').innerHTML = 'keeps a <b>.txt</b> file updated with the current song, so an OBS text source can show it on stream.';
     setupDesktop();
-    setupDownloader();
+    if (desktop.download) setupDownloader(); // downloads (and the songs they add) belong to the main player
     setupOverlay();
   }
   setInterval(updateGreeting, 60_000);

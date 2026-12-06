@@ -63,6 +63,25 @@ pub async fn read_request(stream: &mut TcpStream) -> Option<Request> {
     Some(Request { method, path, query, headers, early_body })
 }
 
+/// The whole request body (its Content-Length), at most `max` bytes.
+pub async fn read_body(stream: &mut TcpStream, req: &Request, max: usize) -> Option<Vec<u8>> {
+    let len = req.content_length();
+    if len > max {
+        return None;
+    }
+    let mut body = req.early_body.clone();
+    let mut chunk = [0u8; 8192];
+    while body.len() < len {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut chunk)).await.ok()?.ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(len);
+    Some(body)
+}
+
 pub fn status_text(code: u16) -> &'static str {
     match code {
         200 => "OK",

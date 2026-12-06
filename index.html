@@ -515,6 +515,7 @@
         <p class="eyebrow">discord</p>
         <p class="hint small">the same commands in your Discord server, as slash commands: <b>/nowplaying</b>, <b>/sr</b>, <b>/playlist</b>, <b>/playlists</b>, <b>/queue</b>, <b>/skip</b>, <b>/wrongsong</b>, <b>/uptime</b> and <b>/aboutme</b> (type <b>/</b> in Discord and they show up). they work in your server, in DMs with the bot, and, once you add moonlit to your Discord account, in any server or DM. while someone types a song in <b>/sr</b>, Discord lists matching songs from your library and from YouTube to pick from (only ones that person is allowed to request). your own bot answers them. the server's owner and people whose roles can manage messages count as mods. the settings above and below (song requests, limits, blocked words) count for Discord too.</p>
         <label class="check"><input type="checkbox" id="dcOn"> answer / commands in my Discord server</label>
+        <label class="check"><input type="checkbox" id="dcBridge"> <span>answer through the FYSC bot (when it's the same bot: the FYSC bot stays connected, lists these commands with its own and passes them to moonlit, so moonlit doesn't connect to Discord itself and the two don't replace each other's commands)</span></label>
         <details class="sp-web" id="dcSetup">
           <summary>make your bot (once, about 2 minutes)</summary>
           <ol class="steps">
@@ -613,6 +614,12 @@
       <label class="check"><input type="checkbox" id="notifyOn"> show a Windows notification when a new song starts</label>
       <label class="check sub-check"><input type="checkbox" id="notifyAlways"> also while moonlit is open in front of you</label>
       <p class="hint small">silent (no sound on stream), with the song's cover.</p>
+      <div id="player2Row" hidden>
+        <button class="pill" id="player2Btn" type="button"><svg><use href="#i-plus"/></svg>open player 2</button>
+        <p class="hint small">a second, separate player in its own window: its own songs, playlists, queue, volume and sound output, so the two never mix. it also has its own OBS overlay and nowplaying.txt (see its settings). chat song requests stay here.</p>
+      </div>
+      <p class="hint" id="player2Hint" hidden>this is <b>player 2</b>: its own songs, playlists, queue, volume and sound output, separate from the main player. it started with the main player's settings; change them here and only player 2 changes. song requests, Spotify and downloads are on the main player.</p>
+      <button class="pill" id="player2Copy" type="button" hidden><svg><use href="#i-plus"/></svg>copy settings from the main player</button>
     </section>
     <section id="appSection">
       <p class="eyebrow">app</p>

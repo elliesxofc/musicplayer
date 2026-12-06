@@ -66,8 +66,15 @@ fn versions_in(s: &str) -> HashSet<String> {
 pub fn request_score(e: &Value, query: &str) -> i64 {
     let ch = { let c = sv(e, "channel"); if c.is_empty() { sv(e, "uploader") } else { c } };
     let title = plain(&format!("{} {}", sv(e, "title"), ch));
-    let words: Vec<String> = plain(query).split(' ').filter(|w| w.chars().count() > 1).map(String::from).collect();
-    let mut score = words.iter().filter(|w| title.contains(w.as_str())).count() as i64 * 2;
+    // whole words from their start ("on" isn't found inside "money"), and words people add to a request
+    // that aren't part of the song's name ("by", "ft", "official", "ncs") don't count (Dec 2026)
+    const FILLER: [&str; 13] = ["by", "ft", "feat", "featuring", "official", "audio", "video", "music", "lyrics", "lyric", "ncs", "release", "please"];
+    let have: Vec<&str> = title.split(' ').collect();
+    let words: Vec<String> = plain(query).split(' ').filter(|w| w.chars().count() > 1 && !FILLER.contains(w)).map(String::from).collect();
+    let found = words.iter().filter(|w| have.iter().any(|h| h.starts_with(w.as_str()))).count();
+    let mut score = found as i64 * 2;
+    // every asked-for word is there (the artist too, when it was named): this is the song, not another one with the same name
+    if !words.is_empty() && found == words.len() { score += 4; }
     let (asked, got) = (versions_in(query), versions_in(&sv(e, "title")));
     for v in &asked { score += if got.contains(v) { 8 } else { -8 }; }
     for v in &got { if !asked.contains(v) { score -= 5; } }
@@ -704,10 +711,27 @@ async fn request(query: String, channels_list: Vec<String>, any_channel: bool, m
         let live = |e: &Value| sv(e, "live_status") == "is_live" || e.get("is_live").and_then(|v| v.as_bool()) == Some(true) || sv(e, "live_status") == "is_upcoming";
         let allowed: Vec<&Value> = candidates.iter().filter(|e| any_channel || allowed_channel(e, &keys)).collect();
         if allowed.is_empty() { return Ok(json!({ "ok": false, "reason": "not-allowed", "title": sv(&candidates[0], "title") })); }
-        let fits: Vec<&&Value> = allowed.iter().filter(|e| !live(e) && e.get("duration").and_then(|d| d.as_f64()).map(|d| d <= max_seconds).unwrap_or(true)).collect();
-        let Some(pick) = fits.first() else {
+        // the first one that fits: not live, and a known length within the limit. Search results can
+        // come without a length: then the video itself is read (at most 3 of those per request), and
+        // one whose length still isn't known doesn't fit (it could be hours long).
+        let mut pick_found: Option<Value> = None;
+        let mut lookups = 0;
+        for e in allowed.iter() {
+            let mut e: Value = (*e).clone();
+            if !live(&e) && e.get("duration").and_then(|d| d.as_f64()).is_none() && lookups < 3 {
+                lookups += 1;
+                let url = format!("https://www.youtube.com/watch?v={}", sv(&e, "id"));
+                if let Ok(full) = run_json(&["-J".into(), "--no-playlist".into(), url]).await { e = full; }
+            }
+            if !live(&e) && e.get("duration").and_then(|d| d.as_f64()).map(|d| d <= max_seconds).unwrap_or(false) {
+                pick_found = Some(e);
+                break;
+            }
+        }
+        let Some(pick_value) = pick_found else {
             return Ok(json!({ "ok": false, "reason": if live(allowed[0]) { "live" } else { "too-long" }, "title": sv(allowed[0], "title") }));
         };
+        let pick = &pick_value;
         let vid = sv(pick, "id");
         let title = { let t = sv(pick, "title"); if t.is_empty() { "untitled".into() } else { t } };
         let artist = [sv(pick, "artist"), sv(pick, "channel"), sv(pick, "uploader")].into_iter().find(|s| !s.is_empty()).unwrap_or_default();

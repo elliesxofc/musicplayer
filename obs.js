@@ -7,7 +7,8 @@
    ($, prefs, toast, desktop, setSettings, setDownloads). */
 
 (() => {
-  if (!desktop) return;
+  // stream control belongs to the main player (player 2 is only a second music player)
+  if (!desktop || (desktop.deck || 1) !== 1) return;
 
   /* ───────────── a small OBS WebSocket (v5) client ───────────── */
   // events we listen for: general, scenes, inputs, outputs, scene items

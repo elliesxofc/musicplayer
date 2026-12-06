@@ -126,11 +126,23 @@ fn settings() -> (bool, String, String) {
     (enabled, token, channel)
 }
 
+/// 2.7.0: "answer through the FYSC bot". The FYSC bot is the same Discord bot: it stays connected, adds moonlit's
+/// commands to its own list, and passes their events to moonlit (POST /discord/event on the overlay server, see
+/// bridge_event). moonlit then doesn't connect to Discord itself, so the two never replace each other's commands.
+/// Answers still come from here, through the interaction's own reply link (no bot login needed for that).
+fn bridged() -> bool {
+    config::get("discord").get("bridge").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
 pub fn start_saved() {
     let (enabled, token, _) = settings();
     let me = bot().run.fetch_add(1, Ordering::SeqCst) + 1;
     lock(&bot().guilds).clear();
     if !enabled { return set_status("off", "off"); }
+    if bridged() {
+        *lock(&bot().token) = token;
+        return set_status("waiting for the FYSC bot to pass on Discord commands", "wait");
+    }
     if token.is_empty() { return set_status("paste your bot's token", "warn"); }
     *lock(&bot().token) = token;
     set_status("connecting to Discord…", "wait");
@@ -165,8 +177,48 @@ fn guild_count_status() {
     } else {
         let (_, _, channel) = settings();
         let wher = if channel.is_empty() { format!("{} server{}", n, if n == 1 { "" } else { "s" }) } else { "your channel".to_string() };
-        set_status(&format!("{} is answering commands in {} ✓", who, wher), "on");
+        let how = if bridged() { " (through the FYSC bot)" } else { "" };
+        set_status(&format!("{} is answering commands in {}{} ✓", who, wher, how), "on");
     }
+}
+
+/// An event the FYSC bot passed on (see bridged): { t: READY | GUILD_CREATE | GUILD_UPDATE | GUILD_DELETE |
+/// INTERACTION_CREATE, d: Discord's own data }. READY's d: { application: { id, owner_id, everywhere }, user: { username } }.
+/// false = moonlit isn't set to answer through the bot (the bot then says so itself).
+pub fn bridge_event(v: Value) -> bool {
+    let (enabled, _, _) = settings();
+    if !enabled || !bridged() { return false; }
+    let kind = v["t"].as_str().unwrap_or("").to_string();
+    let d = v["d"].clone();
+    match kind.as_str() {
+        "READY" => {
+            let id = d["application"]["id"].as_str().unwrap_or("").to_string();
+            let name = d["user"]["username"].as_str().unwrap_or("").to_string();
+            if !id.is_empty() { *lock(&bot().me) = (id, name); }
+            if let Some(o) = d["application"]["owner_id"].as_str() { *lock(&bot().app_owner) = o.to_string(); }
+            if let Some(e) = d["application"]["everywhere"].as_bool() { *lock(&bot().everywhere) = e; }
+            // the servers come right after (and again every few minutes); the known ones stay meanwhile, so a
+            // command that arrives during a resync still knows who the server's owner is
+            guild_count_status();
+        }
+        "GUILD_CREATE" | "GUILD_UPDATE" => {
+            let Some(id) = d["id"].as_str() else { return true };
+            lock(&bot().guilds).insert(id.to_string(), Guild { owner: d["owner_id"].as_str().unwrap_or("").to_string() });
+            guild_count_status();
+        }
+        "GUILD_DELETE" => {
+            if let Some(id) = d["id"].as_str() { lock(&bot().guilds).remove(id); }
+            guild_count_status();
+        }
+        "INTERACTION_CREATE" => {
+            if lock(&bot().me).0.is_empty() {
+                if let Some(a) = d["application_id"].as_str() { lock(&bot().me).0 = a.to_string(); }
+            }
+            tauri::async_runtime::spawn(async move { on_command(&d).await });
+        }
+        _ => {}
+    }
+    true
 }
 
 /// One gateway connection, until it closes.
@@ -318,19 +370,21 @@ fn my_server(d: &Value) -> Option<String> {
 }
 
 /// who used a command: { id, name, mod, owner }, like a YouTube chat viewer
-/// You (the bot's owner) count as the stream owner everywhere; a server's owner and mods only
-/// count in your servers (not in other servers where someone added moonlit to their account).
+/// You (the bot's owner) count as the stream owner everywhere; a server's owner and mods count as
+/// mods, only in servers the bot is in (not where someone added moonlit to their account).
 fn user_of(d: &Value) -> Value {
     let user = if d["member"]["user"].is_object() { &d["member"]["user"] } else { &d["user"] };
     let author_id = user["id"].as_str().unwrap_or("").to_string();
     let mine = my_server(d);
     let app_owner = lock(&bot().app_owner).clone();
-    let owner = (!app_owner.is_empty() && app_owner == author_id)
-        || mine.as_ref().and_then(|g| lock(&bot().guilds).get(g).map(|g| !g.owner.is_empty() && g.owner == author_id)).unwrap_or(false);
+    // only you are the stream owner (full access: any song, any length). A server's owner is a mod
+    // there: the bot can be in servers that aren't yours (e.g. if it's set to Public Bot).
+    let owner = !app_owner.is_empty() && app_owner == author_id;
+    let server_owner = mine.as_ref().and_then(|g| lock(&bot().guilds).get(g).map(|g| !g.owner.is_empty() && g.owner == author_id)).unwrap_or(false);
     let perms = if mine.is_some() { d["member"]["permissions"].as_str().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0) } else { 0 };
     let name = [&d["member"]["nick"], &user["global_name"], &user["username"]]
         .iter().find_map(|v| v.as_str().filter(|s| !s.is_empty())).unwrap_or("someone").to_string();
-    json!({ "id": format!("discord:{}", author_id), "name": name, "mod": owner || is_mod(perms), "owner": owner })
+    json!({ "id": format!("discord:{}", author_id), "name": name, "mod": owner || server_owner || is_mod(perms), "owner": owner })
 }
 
 fn cut(s: &str, max: usize) -> String {
@@ -478,7 +532,7 @@ pub fn discord_get() -> Value {
     let account = if app.is_empty() || !*lock(&bot().everywhere) { String::new() } else {
         format!("https://discord.com/oauth2/authorize?client_id={}&integration_type=1&scope=applications.commands", app)
     };
-    json!({ "enabled": enabled, "hasToken": !token.is_empty(), "channel": channel, "invite": invite, "account": account,
+    json!({ "enabled": enabled, "bridge": bridged(), "hasToken": !token.is_empty(), "channel": channel, "invite": invite, "account": account,
             "everywhere": *lock(&bot().everywhere), "connected": !app.is_empty(), "status": lock(&bot().status).clone() })
 }
 
@@ -489,6 +543,7 @@ pub fn discord_set(next: Value) -> Value {
     let mut c = config::get("discord");
     if !c.is_object() { c = json!({}); }
     if let Some(b) = next.get("enabled").and_then(|v| v.as_bool()) { c["enabled"] = json!(b); }
+    if let Some(b) = next.get("bridge").and_then(|v| v.as_bool()) { c["bridge"] = json!(b); }
     if let Some(s) = next.get("token").and_then(|v| v.as_str()) {
         let t = clean_token(s);
         c["token"] = if t.is_empty() { Value::Null } else { secrets::seal(&t) };

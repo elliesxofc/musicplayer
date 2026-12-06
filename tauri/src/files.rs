@@ -96,9 +96,15 @@ fn base_name(p: &str) -> String {
     Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
+// each player has its own nowplaying file: the main one, and player 2's (window "deck2")
+fn np_key(window: &tauri::WebviewWindow) -> &'static str {
+    if window.label() == "deck2" { "nowPlayingPath2" } else { "nowPlayingPath" }
+}
+
 #[tauri::command]
-pub async fn obs_choose(app: AppHandle) -> Option<Value> {
-    let current = config::get_str("nowPlayingPath");
+pub async fn obs_choose(app: AppHandle, window: tauri::WebviewWindow) -> Option<Value> {
+    let key = np_key(&window);
+    let current = config::get_str(key);
     let mut d = app.dialog().file().set_title("Where should moonlit save the song name for OBS?").add_filter("Text file", &["txt"]);
     if !current.is_empty() {
         let c = PathBuf::from(&current);
@@ -106,29 +112,29 @@ pub async fn obs_choose(app: AppHandle) -> Option<Value> {
         d = d.set_file_name(base_name(&current));
     } else {
         if let Ok(docs) = tauri::Manager::path(&app).document_dir() { d = d.set_directory(docs); }
-        d = d.set_file_name("nowplaying.txt");
+        d = d.set_file_name(if key == "nowPlayingPath2" { "nowplaying2.txt" } else { "nowplaying.txt" });
     }
     let picked = tauri::async_runtime::spawn_blocking(move || d.blocking_save_file()).await.ok()??;
     let path = picked.into_path().ok()?.to_string_lossy().to_string();
-    config::set("nowPlayingPath", json!(path));
+    config::set(key, json!(path));
     Some(json!({ "path": path, "name": base_name(&path) }))
 }
 
 #[tauri::command]
-pub fn obs_get() -> Option<Value> {
-    let p = config::get_str("nowPlayingPath");
+pub fn obs_get(window: tauri::WebviewWindow) -> Option<Value> {
+    let p = config::get_str(np_key(&window));
     (!p.is_empty()).then(|| json!({ "path": p, "name": base_name(&p) }))
 }
 
 #[tauri::command]
-pub fn obs_unlink() -> bool {
-    config::set("nowPlayingPath", Value::Null);
+pub fn obs_unlink(window: tauri::WebviewWindow) -> bool {
+    config::set(np_key(&window), Value::Null);
     true
 }
 
 #[tauri::command]
-pub async fn obs_write(text: String) -> bool {
-    let p = config::get_str("nowPlayingPath");
+pub async fn obs_write(window: tauri::WebviewWindow, text: String) -> bool {
+    let p = config::get_str(np_key(&window));
     if p.is_empty() {
         return false;
     }

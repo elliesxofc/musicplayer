@@ -16,6 +16,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
 const PORTS: [u16; 5] = [4848, 4849, 4850, 4851, 4852];
+// player 2's own overlay (its own server, so the overlay page is the same and OBS just uses another port)
+const PORTS_2: [u16; 5] = [4858, 4859, 4860, 4861, 4862];
 const PAGE: &str = include_str!("../../desktop/overlay.html");
 const VIZCORE: &str = include_str!("../../vizcore.js");
 
@@ -40,12 +42,21 @@ pub struct Overlay {
     port: Mutex<Option<u16>>,
     build: String,
     on_watchers: Mutex<Option<Box<dyn Fn(usize) + Send + Sync>>>,
+    ports: &'static [u16],
 }
 
 static OVERLAY: OnceLock<Arc<Overlay>> = OnceLock::new();
+static OVERLAY_2: OnceLock<Arc<Overlay>> = OnceLock::new();
 
+/// the main player's overlay
 pub fn get() -> Arc<Overlay> {
-    OVERLAY
+    get_deck(1)
+}
+
+/// a player's overlay: 1 = the main player (port 4848), 2 = player 2 (port 4858)
+pub fn get_deck(deck: u8) -> Arc<Overlay> {
+    let (cell, ports): (&OnceLock<Arc<Overlay>>, &'static [u16]) = if deck == 2 { (&OVERLAY_2, &PORTS_2) } else { (&OVERLAY, &PORTS) };
+    cell
         .get_or_init(|| {
             // A fingerprint of the overlay's own files: OBS keeps the page open across moonlit
             // updates, so the page reloads itself when this changes.
@@ -61,6 +72,7 @@ pub fn get() -> Arc<Overlay> {
                 port: Mutex::new(None),
                 build,
                 on_watchers: Mutex::new(None),
+                ports,
             })
         })
         .clone()
@@ -159,7 +171,7 @@ impl Overlay {
     }
 
     pub async fn start(self: Arc<Self>) -> Option<u16> {
-        for p in PORTS {
+        for &p in self.ports {
             if let Ok(listener) = TcpListener::bind(("127.0.0.1", p)).await {
                 *self.port.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
                 let me = self.clone();
@@ -179,6 +191,26 @@ impl Overlay {
     async fn handle(self: Arc<Self>, mut stream: TcpStream) {
         let Some(req) = httpd::read_request(&mut stream).await else { return };
         let cors = [("Access-Control-Allow-Origin", "*"), ("Cache-Control", "no-store")];
+        // 2.7.0: the FYSC bot (the same Discord bot) passes Discord's events for moonlit's / commands here, so only one
+        // program is connected to Discord and the two command lists don't replace each other. Main player only.
+        // Web pages can't use it: browsers always send an Origin header, and adding X-Moonlit-Bridge needs a
+        // preflight request this server doesn't answer.
+        if req.path == "/discord/event" {
+            let allowed = req.method == "POST" && self.ports[0] == PORTS[0] && !req.headers.contains_key("origin")
+                && req.headers.get("x-moonlit-bridge").map(|v| v.as_str()) == Some("1");
+            if !allowed {
+                return httpd::respond(&mut stream, 403, &cors, b"").await;
+            }
+            let Some(body) = httpd::read_body(&mut stream, &req, 1 << 20).await else {
+                return httpd::respond(&mut stream, 400, &cors, b"").await;
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                return httpd::respond(&mut stream, 400, &cors, b"").await;
+            };
+            // 202 = taken (moonlit answers on Discord itself), 409 = moonlit isn't set to answer through the bot
+            let code = if crate::discord::bridge_event(v) { 202 } else { 409 };
+            return httpd::respond(&mut stream, code, &cors, b"").await;
+        }
         if req.method != "GET" {
             return httpd::respond(&mut stream, 405, &cors, b"").await;
         }

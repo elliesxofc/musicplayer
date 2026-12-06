@@ -122,4 +122,34 @@
       done: () => call('move_done'),
     },
   };
+
+  /* Player 2 (Dec 2026): a second, separate player in its own window, with its own library,
+     playlists, queue, volume and sound output (its own storage), and its own OBS overlay
+     (port 4858) and nowplaying file. The things there can only be one of (chat, Discord,
+     song requests, Spotify, downloads, the tray, closing the app, songs opened from Windows)
+     stay with the main player; the Rust side tells the windows apart by their label. */
+  const DECK = Number(window.__MOONLIT_DECK__) || 1;
+  const full = window.moonlitDesktop;
+  if (DECK === 1) {
+    full.deck = 1;
+    full.player2 = { open: () => call('deck2_open') };
+  } else {
+    window.moonlitDesktop = {
+      engine: full.engine,
+      deck: DECK,
+      chooseNowPlayingFile: full.chooseNowPlayingFile,
+      getNowPlayingFile: full.getNowPlayingFile,
+      unlinkNowPlaying: full.unlinkNowPlaying,
+      writeNowPlaying: full.writeNowPlaying,
+      getOpenAtLogin: full.getOpenAtLogin,
+      setOpenAtLogin: full.setOpenAtLogin,
+      version: full.version,
+      // songs opened from Windows always go to the main player
+      takePendingFiles: () => Promise.resolve([]),
+      onOpenFiles: () => {},
+      readFile: full.readFile,
+      playlist: full.playlist,
+      overlay: { ...full.overlay, onWatchers: cb => on('overlay' + DECK + ':watchers', n => cb(n)) },
+    };
+  }
 })();

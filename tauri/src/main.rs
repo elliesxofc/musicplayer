@@ -208,30 +208,34 @@ fn startup_set(app: AppHandle, on: bool) -> bool {
     l.is_enabled().unwrap_or(false)
 }
 
-/* overlay */
+/* overlay: each player has its own (player 2's window is "deck2") */
+fn deck_of(window: &tauri::WebviewWindow) -> u8 {
+    if window.label() == DECK2 { 2 } else { 1 }
+}
 #[tauri::command]
-fn overlay_state(state: Value) {
+fn overlay_state(window: tauri::WebviewWindow, state: Value) {
     if let Value::Object(m) = state {
-        overlay::get().update(m);
+        overlay::get_deck(deck_of(&window)).update(m);
     }
 }
 #[tauri::command]
-fn overlay_spectrum(levels: Vec<f64>) {
-    overlay::get().spectrum(&levels);
+fn overlay_spectrum(window: tauri::WebviewWindow, levels: Vec<f64>) {
+    overlay::get_deck(deck_of(&window)).spectrum(&levels);
 }
 #[tauri::command]
-fn overlay_cover(request: tauri::ipc::Request<'_>) {
+fn overlay_cover(window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>) {
     let h = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok()).map(|s| urlencoding::decode(s).map(|s| s.into_owned()).unwrap_or_default()).unwrap_or_default();
     let bytes = match request.body() {
         tauri::ipc::InvokeBody::Raw(b) if !b.is_empty() => Some(b.clone()),
         _ => None,
     };
-    overlay::get().set_cover(&h("x-id"), &h("x-type"), bytes);
+    overlay::get_deck(deck_of(&window)).set_cover(&h("x-id"), &h("x-type"), bytes);
 }
 #[tauri::command]
-async fn overlay_url() -> Option<String> {
+async fn overlay_url(window: tauri::WebviewWindow) -> Option<String> {
+    let ov = overlay::get_deck(deck_of(&window));
     for _ in 0..50 {
-        if let Some(u) = overlay::get().url() {
+        if let Some(u) = ov.url() {
             return Some(u);
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -249,6 +253,82 @@ fn overlay_open(app: AppHandle, url: String) {
 pub fn open_url(app: &AppHandle, url: &str) {
     use tauri_plugin_opener::OpenerExt;
     let _ = app.opener().open_url(url, None::<&str>);
+}
+
+/* ───────────── player 2 ─────────────
+   A second, separate player in its own window: the same page, told it is player 2 before it
+   loads (so it uses its own storage, overlay and nowplaying file, and leaves chat, Discord,
+   song requests, Spotify, downloads and the tray to the main player). Closing it stops its music;
+   it opens again with moonlit if it was open when moonlit closed. */
+pub const DECK2: &str = "deck2";
+
+fn save_deck2_window() {
+    let Some(w) = APP.get().and_then(|a| a.get_webview_window(DECK2)) else { return };
+    if w.is_minimized().unwrap_or(false) || !w.is_visible().unwrap_or(true) || w.is_maximized().unwrap_or(false) {
+        return;
+    }
+    let scale = w.scale_factor().unwrap_or(1.0);
+    if let (Ok(p), Ok(s)) = (w.outer_position(), w.inner_size()) {
+        let s = s.to_logical::<f64>(scale);
+        config::set("deck2Window", json!({ "x": p.x, "y": p.y, "width": s.width.round(), "height": s.height.round() }));
+    }
+}
+
+pub fn open_deck2(app: &AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window(DECK2) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    let saved = config::get("deck2Window");
+    let num = |k: &str| saved.get(k).and_then(|v| v.as_f64());
+    let init = format!("window.__MOONLIT_DECK__ = 2;
+{}", BRIDGE);
+    let win = WebviewWindowBuilder::new(app, DECK2, WebviewUrl::App("index.html".into()))
+        .title("moonlit · player 2")
+        .inner_size(num("width").unwrap_or(1100.0), num("height").unwrap_or(720.0))
+        .min_inner_size(360.0, 560.0)
+        .background_color(tauri::window::Color(0x17, 0x0a, 0x14, 0xff))
+        .initialization_script(&init)
+        // the same browser options as the main window (both windows share one WebView2 engine)
+        .additional_browser_args("--autoplay-policy=no-user-gesture-required --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection")
+        .on_navigation(|url| {
+            let inside = matches!(url.host_str(), Some("tauri.localhost") | Some("localhost")) || url.scheme() == "tauri";
+            if !inside && (url.scheme() == "http" || url.scheme() == "https") {
+                open_url(&crate::app(), url.as_str());
+            }
+            inside
+        })
+        .on_new_window(|url, _features| {
+            if url.scheme() == "http" || url.scheme() == "https" {
+                open_url(&crate::app(), url.as_str());
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .build()
+        .map_err(|e| e.to_string())?;
+    if let (Some(x), Some(y)) = (num("x"), num("y")) {
+        let _ = win.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
+    }
+    config::set("deck2Open", json!(true));
+    win.on_window_event(|e| match e {
+        WindowEvent::CloseRequested { .. } => {
+            save_deck2_window();
+            // closed by you (not by quitting moonlit): don't open it again next time
+            if !CLOSE.lock().unwrap_or_else(|e| e.into_inner()).ok {
+                config::set("deck2Open", json!(false));
+            }
+        }
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) => save_deck2_window(),
+        _ => {}
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn deck2_open(app: AppHandle) -> Result<(), String> {
+    open_deck2(&app)
 }
 
 fn main() {
@@ -274,7 +354,7 @@ fn main() {
             debug_log, app_version, app_icon, close_seen, close_answer,
             tray_get, tray_set, tray_playing, tray_now_playing,
             startup_get, startup_set,
-            overlay_state, overlay_spectrum, overlay_cover, overlay_url, overlay_open,
+            overlay_state, overlay_spectrum, overlay_cover, overlay_url, overlay_open, deck2_open,
             files::obs_choose, files::obs_get, files::obs_unlink, files::obs_write,
             files::files_pending, files::file_info, files::file_bytes,
             files::playlist_open, files::playlist_save,
@@ -377,6 +457,13 @@ fn main() {
             let ov = overlay::get();
             ov.on_watchers(|n| emit("overlay:watchers", json!(n)));
             tauri::async_runtime::spawn(async move { ov.start().await; });
+            // player 2's overlay (http://localhost:4858/overlay), and player 2 itself if it was open
+            let ov2 = overlay::get_deck(2);
+            ov2.on_watchers(|n| emit("overlay2:watchers", json!(n)));
+            tauri::async_runtime::spawn(async move { ov2.start().await; });
+            if config::get("deck2Open").as_bool().unwrap_or(false) {
+                let _ = open_deck2(app.handle());
+            }
 
             chat::start_saved();
             discord::start_saved();

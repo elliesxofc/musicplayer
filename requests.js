@@ -52,20 +52,37 @@
   const VERSIONS = /\b(instrumental|karaoke|acapella|a cappella|acoustic|remix|live|cover|slowed|reverb|sped up|speed up|nightcore|8d|extended|piano|orchestral|lofi|lo fi|bass boosted|radio edit|cut|demo)\b/g;
   const versionsIn = s => [...new Set((norm(s).match(VERSIONS) || []).map(v => v.replace('speed up', 'sped up')))].sort().join('|');
 
+  // words people add to a request that aren't in a song's name ("Eclipse by Jim Yosef", "… (NCS Release)",
+  // "ft.", "official audio"): ignored when matching, so the song in the library is still found (Dec 2026)
+  const FILLER = new Set(['by', 'ft', 'feat', 'featuring', 'official', 'audio', 'video', 'music', 'lyric', 'lyrics', 'ncs', 'release',
+    'mv', 'hd', 'hq', 'song', 'please', 'pls', 'plz', 'and', 'x', 'vs']);
+  const wordsOf = s => norm(s).split(' ').filter(Boolean);
+  const queryWords = query => wordsOf(query).filter(w => !FILLER.has(w));
+  // a typed word matches a word of the song from its start ("yos" finds "Yosef", but "on" isn't found inside "money")
+  const hits = (have, w) => have.some(h => h.startsWith(w));
+
+  // how well a library song fits the request (lower is better), or null when it doesn't fit:
+  // every typed word must be in the song's artist / title / album, and the version must be the asked one
+  function libraryScore(t, query, words) {
+    const aw = wordsOf(t.artist), tw = wordsOf(t.title), all = [...aw, ...tw, ...wordsOf(t.album)];
+    if (!words.every(w => hits(all, w))) return null;
+    if (versionsIn(t.title) !== versionsIn(query)) return null; // "Song" isn't "Song (Instrumental)", and the other way round
+    const q = words.join(' '), title = tw.filter(w => !FILLER.has(w)).join(' ');
+    if (title === q || `${aw.join(' ')} ${title}` === q || `${title} ${aw.join(' ')}` === q) return -1000; // exactly this song
+    // the artist was named and this is theirs: it wins over another artist's song with the same name
+    const artistNamed = aw.length > 0 && aw.filter(a => !FILLER.has(a)).every(a => words.some(w => a.startsWith(w)));
+    // the song's own title words that weren't asked for (fewer = closer)
+    const extra = tw.filter(w => !FILLER.has(w) && !words.some(q2 => w.startsWith(q2))).length;
+    return (artistNamed ? 0 : 100) + extra * 10 + all.length / 100;
+  }
+
   function findInLibrary(query) {
-    const q = norm(query);
-    const words = q.split(' ').filter(Boolean);
-    if (q.length < 3 || !words.length) return null;
-    const asked = versionsIn(query);
+    const words = queryWords(query);
+    if (norm(query).length < 3 || !words.length) return null;
     let best = null, bestScore = Infinity;
     for (const t of state.tracks) {
-      const title = norm(t.title);
-      const hay = `${norm(t.artist)} ${title} ${norm(t.album)}`;
-      if (!words.every(w => hay.includes(w))) continue;
-      if (versionsIn(t.title) !== asked) continue; // "Song" isn't "Song (Instrumental)", and the other way round
-      // closest match wins: an exact title first, then the one with the least extra text
-      const score = title === q || `${norm(t.artist)} ${title}` === q ? -1 : hay.length - q.length;
-      if (score < bestScore) { best = t; bestScore = score; }
+      const score = libraryScore(t, query, words);
+      if (score !== null && score < bestScore) { best = t; bestScore = score; }
     }
     return best;
   }
@@ -79,14 +96,14 @@
 
   // the library songs Discord suggests while someone types /sr (best fits first)
   function libraryMatches(query, n) {
-    const words = norm(query).split(' ').filter(Boolean);
+    const words = queryWords(query);
     const found = [];
     for (const t of state.tracks) {
-      const hay = `${norm(t.artist)} ${norm(t.title)} ${norm(t.album)}`;
-      if (!words.every(w => hay.includes(w))) continue;
+      const all = [...wordsOf(t.artist), ...wordsOf(t.title), ...wordsOf(t.album)];
+      if (!words.every(w => hits(all, w))) continue;
       if (blockedIn(`${t.title} ${t.artist} ${t.album}`)) continue;
       const starts = words.length && norm(t.title).startsWith(words.join(' ')) ? 0 : 1;
-      found.push({ t, score: starts * 1000 + hay.length });
+      found.push({ t, score: starts * 1000 + all.length });
     }
     return found.sort((a, b) => a.score - b.score).slice(0, n).map(x => x.t);
   }
@@ -216,16 +233,28 @@
     if (!playlistsOn()) return say(`${user.name}, playlist requests are off right now.`);
     if (!query) return say(`${user.name}, type !playlist and a playlist's name (!playlists lists them) or a YouTube playlist link.`);
     if (!mayRequestPlaylists(user)) return say(`${user.name}, only mods can request whole playlists. Request one song with !sr.`);
+    // viewers (when they may request playlists): the same cooldown as !sr, and one playlist at a time,
+    // so one person can't fill the whole queue. Mods and you have no limits.
+    const mod = isMod(user);
+    if (!mod) {
+      const until = cooldowns.get(user.id) || 0;
+      if (Date.now() < until) return say(`${user.name}, you're on cooldown. Please wait ${Math.ceil((until - Date.now()) / 1000)} seconds before requesting again.`);
+      const busy = songRequests.some(r => r.userId === user.id && r.batch) || pending.some(p => p.userId === user.id && p.batch && !p.cancelled);
+      if (busy) return say(`${user.name}, your playlist request is still in the queue. Wait for it to finish first.`);
+      cooldowns.set(user.id, Date.now() + COOLDOWN);
+    }
+    // a request that didn't work doesn't count
+    const failed = text => { if (!mod) cooldowns.delete(user.id); return say(text); };
     const batch = ++batches, max = playlistMax();
     const queued = id => id === state.currentId || songRequests.some(r => r.id === id);
     const add = t => { songRequests.push({ id: t.id, by: user.name, userId: user.id, at: Date.now(), batch }); };
 
     if (!isPlaylistLink(query)) {
       const pl = findPlaylist(query);
-      if (!pl) return say(`${user.name}, there's no playlist called "${query}". !playlists lists them.`);
+      if (!pl) return failed(`${user.name}, there's no playlist called "${query}". !playlists lists them.`);
       const from = songRequests.length + 1;
       const songs = playable(pl).filter(t => !queued(t.id)).slice(0, max);
-      if (!songs.length) return say(`${user.name}, every song from ${pl.name} is already playing or in the queue.`);
+      if (!songs.length) return failed(`${user.name}, every song from ${pl.name} is already playing or in the queue.`);
       songs.forEach(add);
       requestsChanged();
       return say(`${user.name}, ${songs.length} song${songs.length === 1 ? '' : 's'} from ${pl.name} ${songs.length === 1 ? 'has' : 'have'} been added to the queue (#${from}${songs.length > 1 ? `–${songRequests.length}` : ''}).`);
@@ -240,8 +269,8 @@
     if (!list.ok || !list.songs.length) {
       pending.splice(pending.indexOf(job), 1);
       render();
-      if (!list.ok) return say(`${user.name}, ${list.reason === 'link' ? "that isn't a YouTube playlist link." : "I couldn't read that playlist right now."}`);
-      return say(`${user.name}, none of the songs in that playlist can be requested${list.total ? '' : ' (it looks empty or private)'}.`);
+      if (!list.ok) return failed(`${user.name}, ${list.reason === 'link' ? "that isn't a YouTube playlist link." : "I couldn't read that playlist right now."}`);
+      return failed(`${user.name}, none of the songs in that playlist can be requested${list.total ? '' : ' (it looks empty or private)'}.`);
     }
     const title = list.title || 'that playlist';
     say(`${user.name}, getting ${list.songs.length} song${list.songs.length === 1 ? '' : 's'} from ${title} ready…`);

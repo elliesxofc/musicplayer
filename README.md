@@ -59,16 +59,6 @@ drag audio files onto the page or tap **add songs**.
 - **OBS now playing**: keeps a `nowplaying.txt` updated with the current song for an OBS text source. see [`OBS-SETUP.txt`](OBS-SETUP.txt)
 - works with media keys and the lock screen
 
-## Stagelight: OBS remote control
-
-a separate little program (in [`stagelight/`](stagelight/README.md)) that runs on the stream PC and
-lets a phone, tablet or another PC control OBS in a browser, with a username and password for everyone
-(full access, stream control or watch only): go live, record,
-scenes, sources and audio, with the stream's health, plus a live preview where you can move and
-resize sources and add text, websites and colour boxes, and an optional remote display of the
-whole PC (like AnyDesk or Parsec) with mouse and keyboard, off unless switched on. works on the same Wi-Fi, or from anywhere
-through Tailscale. download it from the **Actions** tab → **stagelight app**.
-
 ## desktop app (Windows)
 
 the same player as a real program, written in **Rust** ([Tauri](https://tauri.app)). it
